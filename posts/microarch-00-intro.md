@@ -107,6 +107,7 @@ bookTitle: 微架构安全
    - [两个发射端口空着，为什么只发出一条指令](./microarch-03-execution.md#ooo-issue-ports)
    - [ROB 还有空位，为什么新指令仍进不去](./microarch-03-execution.md#ooo-prf-pressure)
    - [用旧目的编号逐项回滚](./microarch-03-execution.md#ooo-map-rollback)
+   - [两条分支先后预测错误，物理寄存器怎样回收](./microarch-03-execution.md#ooo-nested-recovery)
    - [两条加载都出错时，先报告哪一条](./microarch-03-execution.md#ooo-oldest-exception)
 2. [加载怎样从存储队列拿到数据](./microarch-03d-load-store.md)
    - [较新的存储只覆盖加载的一部分](./microarch-03d-load-store.md#lsu-partial)
