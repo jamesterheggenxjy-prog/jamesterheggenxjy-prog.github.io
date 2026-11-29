@@ -199,6 +199,8 @@ bookTitle: 微架构安全
 4. [Meltdown 源码讲解](./microarch-04h-meltdown-source.md)
 5. [进入内核时怎样切换页表](./microarch-04f-page-table-isolation.md)
 6. [Spectre 变体中的分支与访存推测](./microarch-04c-variants.md)
+   - [Linux 何时会发出一次 IBPB](./microarch-04c-variants.md#variant-switch)
+   - [加载预测还有另一种方向：先猜会不会转发](./microarch-04c-variants.md#variant-fsfp)
 
 读到例题时，先按题设复算一次，再对照手册确认哪些条件可以用于具体处理器。更换行长、替换策略或观察条件时，可以用原来的推理方法重新计算。 [微架构安全学习资料](./microarch-05-sources.md)
 
