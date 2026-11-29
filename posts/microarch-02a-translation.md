@@ -638,6 +638,94 @@ h1 asid=7 walk pa=0x600045e8 value=61 0x90008 0x94010
 
 合并大页的一组输出中，两次报错是为了检查清 V 后的中间状态。最后两次遍历的 PTE 地址完全相同，物理结果仍相差 4 KiB。差值来自大页偏移，原来的两条末级 PTE 已无需读取。模型的 TLB 只存成功的翻译，第二次同步仍保留在程序里，对应真实实现可能保存无效 PTE 的情形。
 
+## 一页改成只读后，另一个核什么时候不能再写 {#x86-mprotect}
+
+一个程序用 `mmap` 取得读写内存，填好一页查找表，再调用 `mprotect(page, 4096, PROT_READ)` 把它设为只读。假定这是一张已经写过的 4 KiB 私有匿名页，基址是 `0x60004000`，物理页框号是 `0x123`。线程 A 发起系统调用，线程 B 和 A 共享地址空间，正在另一颗逻辑 CPU 上运行。B 等 A 通知改完后，尝试写 `0x60004120`。为什么内核不能在页表项改好后就返回？
+
+### 一次权限变更涉及三处状态
+
+下面以原生 x86-64 上的 Linux v6.12 为例，假定上级分页结构允许用户写入，且没有保护键等其他限制。地址偏移 `0x120` 在这张页里。读和写走同一份映射，内核此次修改的是写入权限。
+
+| 状态所在位置 | 修改前 | 修改完成后 | 作用 |
+| --- | --- | --- | --- |
+| 内核的虚拟内存区域（VMA） | `VM_WRITE` 置位 | `VM_WRITE` 清零 | 描述这段地址允许的访问，包括出错后内核能否放行 |
+| 物理内存里的叶子 PTE | 页框 `0x123`，`_PAGE_RW=1` | 页框 `0x123`，`_PAGE_RW=0` | 为重新遍历页表的 CPU 提供映射和权限 |
+| 各逻辑 CPU 的地址翻译缓存 | 可能有可写的旧翻译 | 旧翻译失效，后续可填入只读翻译 | TLB 命中时，CPU 可以用这里缓存的权限判断本次访问 |
+
+Linux 进入 `mprotect_fixup()` 后调整相应 VMA 的权限，`vma_set_page_prot()` 据此更新用于设置表项的保护属性。接着 `change_protection()` 走到普通页的 `change_pte_range()`。对本例已经存在的叶子项，内核在页表锁保护下取出旧项，用 `pte_modify()` 生成新项，再提交到页表。原有页框号仍是 `0x123`。因此读同一地址时，物理地址依旧是 `0x123120`。
+
+### 改完 PTE，为什么还要等待远端
+
+假设 A 和 B 都缓存过可写翻译。A 写入 PTE 后，B 的一次 TLB 命中仍可能取到旧写权限。数据缓存一致性让其他 CPU 重新读取 PTE 时看见新值。TLB 保存的是之前从页表得到的翻译和权限，命中时可以跳过这次页表读取。
+
+提交 PTE 后，x86 的 `pte_needs_flush()` 会检查有无需要失效的变化。`_PAGE_RW` 从 1 变为 0 命中这项检查。随后 `tlb_flush_pte_range()` 把 `[0x60004000, 0x60005000)` 记入 `mmu_gather` 的待处理范围。记录范围时可以合并多个修改，真正的失效可以在结束 VMA 处理或收尾时提交。
+
+原生 x86 的范围失效路径随后处理本地翻译，并通知仍在相关 CPU 上使用的翻译上下文。本例 B 正在运行同一地址空间，远端处理需要完成相应失效，调用方才可结束这次同步。Linux 用代数记录每个逻辑 CPU 对该地址空间处理到了哪一次变更。下节会用两次通知解释为什么有时可以只失效一页，有时需要扩大范围。
+
+| A 执行到哪里 | B 对同一地址执行用户态存储时，CPU 使用的权限 |
+| --- | --- |
+| 新 PTE 已写好，B 尚未处理失效 | 若命中旧的可写翻译，仍可能允许写入 |
+| B 已处理失效，下一次存储重新取得翻译 | 使用新的只读权限，产生页错误 |
+| `mprotect` 成功返回，A 通知 B 开始写 | B 必须按只读权限执行，普通用户进程收到 `SIGSEGV`，本例的 `si_code` 为 `SEGV_ACCERR` |
+
+最后一行的“通知”需要正常的线程同步，例如互斥量或原子标志，使 B 确认调用已经返回。假如 B 在变更尚未完成时就执行了存储，内核完成失效也不会回滚已经成功的写入。
+
+### 用 C 跟踪两个 CPU 各自看到的权限
+
+下面是可以直接运行的教学模型。它只保存叶子 PTE 和两份 TLB 权限，假定两个 CPU 都曾缓存这张页。每次查询时，TLB 命中便复用已有权限，未命中就从 PTE 填入。为了让表里的时序清楚可见，模型由 `main` 顺序交付本地和远端的失效事件。
+
+```c
+#include <stdbool.h>
+#include <stdio.h>
+
+struct Entry {
+    bool valid;
+    bool writable;
+};
+
+struct Mapping {
+    bool pte_writable;
+    struct Entry tlb[2];
+};
+
+static const char *check_store(struct Mapping *mapping, unsigned cpu)
+{
+    struct Entry *entry = &mapping->tlb[cpu];
+    if (!entry->valid) {
+        entry->writable = mapping->pte_writable;
+        entry->valid = true;
+    }
+    return entry->writable ? "write allowed" : "protection fault";
+}
+
+int main(void)
+{
+    struct Mapping mapping = { true, { { true, true }, { true, true } } };
+
+    mapping.pte_writable = false;
+    mapping.tlb[0].valid = false;
+    printf("CPU 0 after local invalidate: %s\n", check_store(&mapping, 0));
+    printf("CPU 1 before remote invalidate: %s\n", check_store(&mapping, 1));
+
+    mapping.tlb[1].valid = false;
+    printf("CPU 1 after remote invalidate: %s\n", check_store(&mapping, 1));
+    return 0;
+}
+```
+
+```text
+CPU 0 after local invalidate: protection fault
+CPU 1 before remote invalidate: write allowed
+CPU 1 after remote invalidate: protection fault
+```
+
+::: details 练习｜B 从未访问这张页
+
+保留 A、B 共享地址空间的条件，把 B 的初始 TLB 表项设为无效。等 A 写完 PTE、但尚未交付远端失效时，B 第一次写这张页，会得到哪项权限？
+
+B 未命中 TLB，从已经更新的 PTE 取得只读权限，所以存储产生保护错误。内核按可能保有旧翻译的上下文协调失效，通常没有逐页探测对方 TLB 内容的依据。
+:::
+
 ## 两次页表更新先后到达，CPU 怎样补齐失效 {#x86-tlb-generation}
 
 前面的跨核例题只改一项 PTE。实际系统可能有两个线程同时修改同一个地址空间。接收方要判断，自己收到的这次通知能否覆盖此前所有尚未处理的更新。这里用 Linux v6.12 的 x86 路径说明。题设启用了 PCID，先关闭页表隔离，关注当前逻辑 CPU 上这个地址空间的非全局翻译。若启用了页表隔离，还要按[用户和内核两份 PCID 的规则](./microarch-04f-page-table-isolation.md#pti-tlb)处理对应的翻译。
@@ -1138,6 +1226,7 @@ A 仍读 `0x401235e8`。它的上下文选择另一套页表，`PSCID=7` 也不�
 - [Linux 的页表、TLB 和遍历缓存](https://docs.kernel.org/mm/page_tables.html)
 - [Linux 内核对缓存与 TLB 同步接口的说明](https://docs.kernel.org/core-api/cachetlb.html)
 - [Linux v6.12 的 x86 TLB 代数比较与部分失效](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/tlb.c#L730-L827) · [按上下文和代数选择 ASID 槽](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/tlb.c#L201-L235)
+- [Linux v6.12 的 mprotect 页表更新](https://github.com/torvalds/linux/blob/v6.12/mm/mprotect.c) · [x86 PTE 失效判断](https://github.com/torvalds/linux/blob/v6.12/arch/x86/include/asm/tlbflush.h) · [x86 用户态页错误处理](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/fault.c)
 - [Intel 软件开发手册第 3A 卷，第 5.6.2、5.7 节，保护键、权限和页错误码](https://cdrdv2-public.intel.com/843856/253668-sdm-vol-3a-dec-24.pdf)
 - [Linux 6.12 内核文档，x86-64 内存保护键与故障报告](https://docs.kernel.org/6.12/core-api/protection-keys.html) · [glibc 手册，键的分配、绑定和释放](https://sourceware.org/glibc/manual/2.41/html_node/Memory-Protection.html)
 - [RISC-V International IOMMU 规范 v20250620，设备目录、设备上下文与翻译过程](https://docs.riscv.org/reference/iommu/v20250620/iommu_data_structures.html)。本文图 4 为该页图 7 原图，由 RISC-V International 发布，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可。
