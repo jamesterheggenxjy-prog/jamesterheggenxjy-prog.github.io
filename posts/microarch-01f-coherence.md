@@ -422,6 +422,105 @@ W1=12  I/-  M/12  L2=9  ACK=[]
 核 0 先取得 E。它可以直接写并转为 M，`upgrade` 仍为空。后来核 1 读时，还是要从独占持有者取出 9。E 转 M 可以在本地完成。
 :::
 
+## 两个核心怎样原子地增加同一个计数器 {#coherence-lrsc}
+
+两个核心各执行一次计数器加一。假设计数器起初是 10，两个核心都在任何写入发生前读到 10，各自在寄存器里算出 11，随后依次写回 11。两次写入完全可以遵守缓存一致性，最终却只增加了 1。原子读改写需要让写入和它所依据的那次读取成为一个整体。RISC-V 的 Zalrsc 扩展用一对指令完成这种检查：先用 `LR` 读取并建立保留，再用 `SC` 尝试写入。
+
+### 保留记录存什么
+
+以普通可缓存内存中一个四字节对齐的计数器为例。每个 hart（硬件线程）有自己的保留状态。用一个简化硬件结构表示，可以把它看成一份包含地址范围和有效位的记录。执行 `lr.w` 时，读取的数据送进目标寄存器，同时登记一个覆盖这四个字节的**保留集合**。数据用于接下来的计算，保留集合用于判断这一轮计算还能否写回。两个 hart 可以同时读到同一个值，也可以同时保留同一个地址。
+
+观察到其他 hart 对保留集合内的写入后，后续 `sc.w` 必须失败。实现可以用一致性事务提供这类冲突信息，ISA 规定的是最终可观察的结果。缓存行的 M、E、S、I 状态描述该行的缓存副本与访问权限。保留状态还关联某个 hart 上一次 LR，属于另一份状态。比如一个 hart 在 LR 后收到影响它的写入事件，后来即使重新获得该行的写入权限，也不能靠这份权限恢复原来的保留。
+
+`sc.w` 使用三个寄存器：地址寄存器指出写到哪里，源寄存器给出要写的四字节值，目标寄存器接收状态。正常完成时，成功返回 0 并写入内存，失败返回非零且不更新内存。一次 SC 无论成功还是失败都会清掉本 hart 的保留，下次尝试要重新 LR。
+
+### 看一轮失败和重试
+
+下面是两个 hart 都执行的 RV64 指令序列。进入时 `a0` 指向同一个计数器。LR 把读出的 32 位值符号扩展到寄存器，SC 只取待写值的低 32 位。
+
+```asm
+retry:
+    lr.w  t0, (a0)       # 读计数器，建立保留
+    addi  t1, t0, 1      # 在寄存器中计算新值
+    sc.w  t2, t1, (a0)   # 尝试写入，t2 接收状态
+    bnez  t2, retry      # 写入失败，重新读并重新计算
+```
+
+| 顺序 | hart 0 | hart 1 | 计数器 |
+| --- | --- | --- | --- |
+| 1 | LR 读到 10，建立保留，算出 11 | | 10 |
+| 2 | | LR 读到 10，建立保留，算出 11 | 10 |
+| 3 | 这次写入使旧保留失效 | SC 写入 11，返回 0 | 11 |
+| 4 | SC 返回非零，寄存器中的 11 没有写入内存 | | 11 |
+| 5 | 重试时 LR 读到 11，算出 12；SC 写入 12，返回 0 | | 12 |
+
+第 4 步的失败由写入事件触发。即使 hart 1 写回的数值碰巧等于写入前的值，仍不能把保留看成一次数值相等测试。第 5 步必须重算，直接用旧寄存器里的 11 再写一次仍会漏掉一次更新。表中的最后一次 SC 取教学例里允许的成功结果。实现允许某些尝试失败，重试代码必须处理非零状态。Zalrsc 对满足约束的重试循环和支持相应保证的内存区域规定了进展条件，竞争中没有每个 hart 固定的重试次数上限。
+
+这段循环只更新计数器本身，未设置 `.aq` 和 `.rl`。如果程序还借计数器发布另一处内存中的数据，需要另行建立读写双方的内存顺序。后文的[就绪标志例题](#coherence-release-acquire)会推导这种跨地址的关系。
+
+### 用 C 对照每一步
+
+下面的模型由 `main` 按表格顺序交付读写事件。这里只有一个计数器，因此每个 hart 只需要一个有效位。成功写入使两个保留位都清零。模型将成功的检查和写入放在同一个步骤内，也省略了允许的其他失败原因。
+
+```c
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+struct Counter {
+    uint32_t value;
+    bool reserved[2];
+};
+
+static uint32_t load_reserved(struct Counter *counter, unsigned hart)
+{
+    counter->reserved[hart] = true;
+    return counter->value;
+}
+
+static int store_conditional(struct Counter *counter, unsigned hart,
+                             uint32_t value)
+{
+    bool valid = counter->reserved[hart];
+    counter->reserved[hart] = false;
+    if (!valid)
+        return 1;
+
+    counter->value = value;
+    counter->reserved[0] = false;
+    counter->reserved[1] = false;
+    return 0;
+}
+
+int main(void)
+{
+    struct Counter counter = { .value = 10, .reserved = { false, false } };
+    uint32_t old0 = load_reserved(&counter, 0);
+    uint32_t old1 = load_reserved(&counter, 1);
+    int status1 = store_conditional(&counter, 1, old1 + 1u);
+    int status0 = store_conditional(&counter, 0, old0 + 1u);
+    printf("hart 1 SC=%d, hart 0 SC=%d, counter=%u\n",
+           status1, status0, (unsigned)counter.value);
+
+    old0 = load_reserved(&counter, 0);
+    status0 = store_conditional(&counter, 0, old0 + 1u);
+    printf("hart 0 retry SC=%d, counter=%u\n",
+           status0, (unsigned)counter.value);
+    return 0;
+}
+```
+
+```text
+hart 1 SC=0, hart 0 SC=1, counter=11
+hart 0 retry SC=0, counter=12
+```
+
+::: details 练习｜另一个 hart 只更新同一行中的相邻字
+计数器占 `0x1000–0x1003`，旁边的状态字段占 `0x1004–0x1007`，两者同在一条 64 字节缓存行。hart 0 对计数器执行 LR，hart 1 在 LR 和 SC 之间写状态字段。分别假定保留集合覆盖整行、只覆盖计数器的四个字节。能否推出 hart 0 的 SC 必然失败？
+
+覆盖整行时，观察到的写入与保留集合重叠，SC 必须失败。只覆盖四字节时，这次写入没有命中保留集合，仅凭该写入和同一缓存行这两个条件，无法推出 SC 必须失败，也无法保证成功。先确定处理器的保留范围，再用访问地址判断冲突。
+:::
+
 ## 发布数据时还需要什么顺序 {#coherence-vs-consistency}
 
 缓存一致性主要回答“同一份数据的多个缓存副本怎样保持可解释”，并为同一地址上的写入确定一致的顺序。内存顺序则回答“程序对不同地址的读写，其他核心可以按什么顺序观察”。一个核心先写数据，再写就绪标志；另一个核心读到标志，并不只靠两条缓存行各自正确，就能推出它也一定读到新数据。还需要符合语言和 ISA 规定的同步关系。
@@ -792,6 +891,7 @@ Prime+Probe 观察的是另一种现象。观察者先占用一组缓存位置�
 - [gem5 v24.1.0.3 的 L1 状态和事务表](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/ruby/protocol/MESI_Two_Level-L1cache.sm)
 - [gem5 v24.1.0.3 的 L2 目录字段和过渡状态](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/ruby/protocol/MESI_Two_Level-L2cache.sm)
 - [RISC-V 的 RVWMO 内存顺序模型](https://docs.riscv.org/reference/isa/unpriv/rvwmo.html)
+- [RISC-V 非特权规范，Zalrsc 的保留集合、条件写入和进展保证](https://docs.riscv.org/reference/isa/_attachments/riscv-unprivileged.pdf)
 - [RISC-V Zifencei，数据存储和后续取指的同步](https://docs.riscv.org/reference/isa/unpriv/zifencei.html)
 - [Linux v6.12 RISC-V 指令缓存同步的系统调用入口](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/kernel/sys_riscv.c) · [按地址空间分派](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/mm/cacheflush.c) · [切入时补做同步](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/mm/context.c)
 - [Linux 6.12 动态 DMA 映射指南，收包缓冲区的流式映射与重复使用](https://docs.kernel.org/6.12/core-api/dma-api-howto.html)
