@@ -131,6 +131,7 @@ bookTitle: 微架构安全
    - [线程换了 CPU，计数跟着谁走](./microarch-04a-measurement.md#pmu-task-vs-cpu)
    - [分两段读取时，先取差值再换算](./microarch-04a-measurement.md#pmu-delta)
    - [两个事件一起计数，能代表整段执行吗](./microarch-04a-measurement.md#pmu-group-window)
+   - [计数器还有空位，为什么整个事件组仍装不下](./microarch-04a-measurement.md#pmu-counter-slots)
    - [为什么样本会落在加法指令上](./microarch-04a-measurement.md#pmu-sampling-skid)
    - [同样四次未命中，为什么有时只等一轮](./microarch-04a-measurement.md#pmu-miss-overlap)
 2. [一次缓存计时能说明什么](./microarch-04b-observation.md)
