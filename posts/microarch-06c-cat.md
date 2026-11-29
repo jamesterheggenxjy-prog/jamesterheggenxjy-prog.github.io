@@ -232,6 +232,72 @@ CLOS 选择分配配置，RMID（Resource Monitoring ID，资源监测编号）�
 
 占用快照可以说明某一监控组在某一缓存域还保有多少数据。若要评价分区是否减少了相互替换，还需用固定工作量比较 LLC 请求和未命中，写明运行在哪个域、哪些组同时活动、何时开始计数。若两组已减少 LLC 替换，却仍共用 DRAM 控制器，未命中返回可能继续排队。[DRAM 行调度的例题](./microarch-06b-memory-queue.md#memory-row)给出了两次未命中数量相同而完成时刻不同的情形。
 
+### 删除监测组后，为什么不能立刻重用 RMID {#cat-rmid-limbo}
+
+设管理员删除了监测组甲，要为另一批任务建立监测组乙。此时没有任务继续用甲的 RMID 发起新访问，但甲以前填入的行仍可能留在多个 LLC 域。假如马上把同一个 RMID 发给乙，硬件仍会根据原编号统计这些旧行，乙的占用读数就可能包含甲留下的数据。组目录的生命周期由内核管理，缓存行上的监测归属则随缓存状态变化。
+
+在 x86 的 Linux v6.12 中，启用 LLC 占用监测时，`free_rmid()` 先将可回收的编号置入等待回收状态，内核称为 **limbo**。`add_rmid_to_limbo()` 在每个 L3 监测域的 `rmid_busy_llc` 位图里标记该编号，`rmid_entry.busy` 记录还有几个域尚未通过检查。随后各域的工作函数读取同一编号在本域的 `llc_occupancy`。读取成功且低于 `info/L3_MON/max_threshold_occupancy` 的阈值时，该域清掉对应位，`busy` 减一。普通检查遇到读取失败或读数大于等于阈值时保留标记。最后一个域通过之后，编号才进入空闲表。没有启用 LLC 占用监测时，这个版本的 `free_rmid()` 直接将编号放回空闲表。
+
+举例说，甲的 RMID 是 7。两个监测域分别记作 0 和 1，题设把阈值设为 256 B，整个过程中没有其他空闲编号。表中每一行是一个域完成一次检查后的状态。读数是题设给定的字节数，两个域无需同时检查。
+
+| 事件 | 本次读取 | 尚未通过的域 | `busy` | 此时能否将 RMID 7 发给乙 |
+| --- | ---: | --- | ---: | --- |
+| 删除甲，标记两个域 | — | 0、1 | 2 | 不能 |
+| 域 0 检查 | 192 B | 1 | 1 | 不能 |
+| 域 1 第一次检查 | 256 B | 1 | 1 | 不能，恰好等于阈值 |
+| 域 1 第二次检查 | 128 B | 无 | 0 | 可以 |
+
+这项检查既不求两个域的总和，也不要求两次读取发生在同一时刻。通常由各域继续检查自己的待回收编号。即便旧行现在已自然逐出，内核也要等检查确认。通过的域可以还有少量旧占用，例如表里的 128 B；阈值限定的是允许的残留，而不是一次清空缓存的命令。若空闲表为空且仍有编号在等待，分配函数可以返回 `-EBUSY`。如果空闲表和等待回收的编号都没有，则这条分配路径返回 `-ENOSPC`。两种错误都可能阻止创建监测组，但前者还有待检查的编号。
+
+下面的 C11 教学模型只重放一个 RMID，不读硬件。`pending` 的第 0、1 位就是两个域的待检查标记，`busy` 对应还未清除的标记数。第一次检查读数 192 B 时只清一位，最后一次检查才把编号交还给分配池。可以把最后一笔的 `read_ok` 改成 `false`，观察回收如何被推迟。
+
+```c
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+
+struct Rmid {
+    unsigned pending;
+    unsigned busy;
+};
+
+static void check_domain(struct Rmid *rmid, unsigned domain,
+                         bool read_ok, unsigned bytes)
+{
+    const unsigned bit = 1u << domain;
+    if ((rmid->pending & bit) && read_ok && bytes < 256) {
+        rmid->pending &= ~bit;
+        --rmid->busy;
+    }
+    printf("domain %u, %u B: pending=0x%x busy=%u (%s)\n",
+           domain, bytes, rmid->pending, rmid->busy,
+           rmid->busy ? "waiting" : "reusable");
+}
+
+int main(void)
+{
+    struct Rmid rmid = {.pending = 3, .busy = 2};
+    check_domain(&rmid, 0, true, 192);
+    check_domain(&rmid, 1, true, 256);
+    check_domain(&rmid, 1, true, 128);
+    assert(rmid.pending == 0 && rmid.busy == 0);
+    return 0;
+}
+```
+
+```text
+domain 0, 192 B: pending=0x2 busy=1 (waiting)
+domain 1, 256 B: pending=0x2 busy=1 (waiting)
+domain 1, 128 B: pending=0x0 busy=0 (reusable)
+```
+
+::: details 练习｜一个域已经降到零，另一个域恰好在阈值上
+
+把域 0 的读数改为 0 B，并且域 1 此后一直报告 256 B。总占用已不超过 256 B，为什么编号还不能重用？
+
+阈值逐域应用，且普通回收要求读数严格小于阈值。域 1 的标记并未清除，`busy` 还是 1。如果没有其他空闲编号，创建监测组仍可能遇到 `-EBUSY`。排查时可对照 `mon_llc_occupancy_limbo` 跟踪事件提供的编号、域和字节数，事件出现的时机由内核检查决定。
+:::
+
 ### 把两个域的流量读数换成带宽 {#cat-mbm}
 
 若处理器提供内存带宽监测（Memory Bandwidth Monitoring，MBM），Linux `resctrl` 可以按监测组和 L3 域给出累计字节数。先在 `info/L3_MON/mon_features` 确认事件存在，再读组目录下 `mon_data/mon_L3_XX/mbm_total_bytes`。普通监测组给出本组读数，控制组的读数已经包含下面的监测组。若把父组和子组相加，会重复计算子组的流量。
@@ -424,6 +490,7 @@ four blocks, mask=f: second lap 4/4
 - [Intel CAT 的服务等级与缓存空间分配](https://www.intel.com/content/www/us/en/developer/articles/technical/introduction-to-cache-allocation-technology.html)
 - [Intel RDT 架构规范，CLOS、RMID 和容量掩码](https://cdrdv2-public.intel.com/851356/356688-004-intel-rdt-architecture-spec.pdf)
 - [Linux v6.12 resctrl 文档，分配规则、组切换和缓存占用](https://docs.kernel.org/6.12/arch/x86/resctrl.html#resource-allocation-rules)
+- [Linux v6.12 resctrl 文档，RMID 等待回收与占用阈值](https://docs.kernel.org/6.12/arch/x86/resctrl.html#max-threshold-occupancy-generic-concepts) · [对应的回收与分配源码](https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/cpu/resctrl/monitor.c)
 - [Linux v6.12 resctrl 文档，启用 CDP 后的 L3 配置格式](https://docs.kernel.org/6.12/arch/x86/resctrl.html#l3-schemata-file-details-cdp-enabled-via-mount-option-to-resctrl)
 - [Linux v6.12 x86 的 CDP 掩码下标计算](https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/cpu/resctrl/ctrlmondata.c#L251-L261) · [启用 CDP 后的等级数量](https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/cpu/resctrl/rdtgroup.c#L2408-L2421)
 - [Linux v6.12 resctrl 文档，MBM 事件与带宽计数配置](https://docs.kernel.org/6.12/arch/x86/resctrl.html#filesystem-interface)
