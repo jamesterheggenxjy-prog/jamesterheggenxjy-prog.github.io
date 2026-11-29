@@ -158,6 +158,7 @@ bookTitle: 微架构安全
    - [LLC 没存这条行，哪个核心能提供最新数据](./microarch-06a-shared-cache.md#llc-home-agent)
    - [LLC 未命中是否等于 DRAM 读取？](./microarch-06a-shared-cache.md#llc-miss-source)
 2. [未命中次数相同，为什么内存等待更长](./microarch-06b-memory-queue.md)
+   - [一个物理地址怎样先选通道，再选行](./microarch-06b-memory-queue.md#memory-channel-interleave)
    - [一个读包跨两个存储体，要等哪一半](./microarch-06b-memory-queue.md#memory-split-bank-response)
    - [两个存储体怎样共用一条数据总线](./microarch-06b-memory-queue.md#memory-bank-overlap)
    - [写队列积满到什么程度，读请求要让路](./microarch-06b-memory-queue.md#memory-write-drain)
