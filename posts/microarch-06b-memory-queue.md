@@ -190,6 +190,89 @@ gem5 默认的 `frfcfs` 会检查这些条件。在选定的读写队列和优�
 
 第一行先支付一次换行成本。A0 从 4 到 11，A1 沿用 row 11，于 13 完成。B0 得重新打开 row 10，于 20 完成，B1 再用 2 周期。第二行的 B0、B1 在 6、8 完成，随后只切换一次行，A0、A1 因此到 15、17 才完成。两条规则下 A 都有两次 LLC 未命中，而且读出同样的数据。行命中优先使整批提前 5 周期结束，A 的两笔却各晚了 4 周期。若只报告整批完成时间，就看不出 A 的等待增加。
 
+### 一个物理地址怎样先选通道，再选行 {#memory-channel-interleave}
+
+上面的单通道题已经把请求送到了一个控制器。若机器有多个控制器，中间还多了一层选择。互连根据各控制器声明的地址范围决定该从哪个端口发送。控制器内的 DRAM 接口再把请求解成 rank、bank 和 row。即使两个请求的行号一样，也要同时比较通道、rank 和 bank，才知道它们是否共用一个行缓冲。
+
+以 gem5 v24.1.0.3 的 `ChanneledMemory` 和 `RoRaBaCoCh` 为例，设物理内存从 0 开始，两个通道按 128 B 交织，不用异或。第一个 128 B 送通道 0，第二个送通道 1，然后交替。题设每次 DRAM 突发是 64 B，每行缓冲容纳四个突发，每通道两个 rank，每 rank 四个 bank，示例中的行号都在有效范围内。这组尺寸用于手算。gem5 会按照实际配置计算通道交织位置和突发、行缓冲等参数。
+
+| 物理地址位 | 字段 | 在这道题里的用途 |
+| --- | --- | --- |
+| `[5:0]` | 突发内偏移 | 决定 64 B 中的字节位置 |
+| `[6]` | 列号的低位 | 同一个 128 B 条带内有两个突发 |
+| `[7]` | 通道 | 互连用它选控制器端口 |
+| `[8]` | 列号的高位 | 同一行的另外两个突发在本通道的下一个条带 |
+| `[10:9]` | bank | 选四个存储体中的一个 |
+| `[11]` | rank | 在本通道选一组 DRAM 芯片 |
+| `[12]` 及以上 | row | 选该 bank 内的一行 |
+
+尽管映射名字的右端是 `Ch`，一个条带比一次突发大时，仍有列号的低位处在通道位下面。在控制器内部，`getCtrlAddr()` 先把交织的地址范围压成连续的本地地址。对本题，保留物理地址的低七位，将第 7 位以上的部分下移一位，恰好去掉通道位。然后除以突发大小，得到本地突发编号。依次取余并整除四列、四个 bank、两个 rank，就能算到行号。实际 `decodePacket()` 只需要从地址确定调度用的 rank、bank、row，表里还单列了被剥离的突发列号，便于解释相邻地址的关系。
+
+以 `0x1700` 为例，地址的第 7 位为 0，送通道 0。压紧得到 `0x0b80`，除以 64 得 46。`46 % 4 = 2`，是第 2 列。去掉列号后得到 11，故 `11 % 4 = 3`，目标为 bank 3。再除以 4 得 2，说明 rank 为 0、row 为 1。
+
+| 物理地址 | 通道 | 本地地址 | 列 | bank | rank | row |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `0x1600` | 0 | `0x0b00` | 0 | 3 | 0 | 1 |
+| `0x1640` | 0 | `0x0b40` | 1 | 3 | 0 | 1 |
+| `0x1680` | 1 | `0x0b00` | 0 | 3 | 0 | 1 |
+| `0x1700` | 0 | `0x0b80` | 2 | 3 | 0 | 1 |
+| `0x1800` | 0 | `0x0c00` | 0 | 0 | 1 | 1 |
+| `0x2600` | 0 | `0x1300` | 0 | 3 | 0 | 2 |
+
+若 `0x1600` 的读取打开了通道 0、rank 0、bank 3 的第 1 行，且中间没有关行，读 `0x1640` 和 `0x1700` 都可使用该行。`0x1680` 虽然有完全相同的本地地址，其状态归通道 1 管理。`0x1800` 与原请求共享通道，但会查另一个 rank 的 bank。`0x2600` 则命中同一个 bank 的地址范围，却需要不同的行。把这些地址交给调度器之前，先分清哪些请求可能共用行缓冲，以及哪些只共用上游互连或通道总线。
+
+下面的 C11 程序复算表中的地址。最后再把交织粒度改成 64 B。`channel_bit` 是通道选择位的位置，另一份配置只改这一项，控制器的几何尺寸保持不变。
+
+```c
+#include <stdio.h>
+
+static void decode(unsigned address, unsigned channel_bit)
+{
+    const unsigned low_mask = (1u << channel_bit) - 1;
+    const unsigned channel = (address >> channel_bit) & 1;
+    const unsigned packed = (address & low_mask) | ((address >> 1) & ~low_mask);
+    const unsigned burst = packed / 64;
+    const unsigned column = burst % 4;
+    const unsigned after_column = burst / 4;
+    const unsigned bank = after_column % 4;
+    const unsigned after_bank = after_column / 4;
+    const unsigned rank = after_bank % 2;
+    const unsigned row = after_bank / 2;
+
+    printf("0x%04x: ch=%u local=0x%04x col=%u bank=%u rank=%u row=%u\n",
+           address, channel, packed, column, bank, rank, row);
+}
+
+int main(void)
+{
+    const unsigned addresses[] = {0x1600, 0x1640, 0x1680, 0x1700, 0x1800, 0x2600};
+    for (unsigned i = 0; i < sizeof addresses / sizeof addresses[0]; ++i)
+        decode(addresses[i], 7);
+
+    puts("64 B stripe:");
+    decode(0x1640, 6);
+    decode(0x1680, 6);
+    return 0;
+}
+```
+
+```text
+0x1600: ch=0 local=0x0b00 col=0 bank=3 rank=0 row=1
+0x1640: ch=0 local=0x0b40 col=1 bank=3 rank=0 row=1
+0x1680: ch=1 local=0x0b00 col=0 bank=3 rank=0 row=1
+0x1700: ch=0 local=0x0b80 col=2 bank=3 rank=0 row=1
+0x1800: ch=0 local=0x0c00 col=0 bank=0 rank=1 row=1
+0x2600: ch=0 local=0x1300 col=0 bank=3 rank=0 row=2
+64 B stripe:
+0x1640: ch=1 local=0x0b00 col=0 bank=3 rank=0 row=1
+0x1680: ch=0 local=0x0b40 col=1 bank=3 rank=0 row=1
+```
+
+::: details 练习｜`0x1600` 和 `0x1640` 还能共用打开行吗
+
+改用 64 B 交织时，`0x1600` 仍送通道 0，`0x1640` 却改送通道 1，所以两个请求要分别看各通道的打开行。物理地址相差一条缓存行，是否同属一行缓冲由具体映射决定。
+:::
+
 ### 两个存储体怎样共用一条数据总线 {#memory-bank-overlap}
 
 上一题的请求都落在同一个 bank，并按题设逐笔完成。现在仍用原来的地址映射，在同一通道、同一 rank 内安排两个读请求。A 读 `0x1600`，它在 bank 0 的第 11 行。B 读 `0x1700`，相差的 `0x100` 恰好改变了选 bank 的那一位，因此落在 bank 1 的第 11 行。两者的行号相同，各自对应独立的行缓冲。题设 bank 0 已打开第 11 行，bank 1 尚未激活任何行。
@@ -536,6 +619,8 @@ B0 在 `[0, 4)`。A0 到达时还需等一周期，随后在 `[4, 8)` 完成服�
 :::
 
 ## 参考文献
+
+- [gem5 v24.1.0.3 通道地址范围的交织配置](https://github.com/gem5/gem5/blob/v24.1.0.3/src/python/gem5/components/memory/memory.py#L135-L158) · [控制器内的本地地址与 DRAM 解码](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/dram_interface.cc#L770-L846)
 
 - [gem5 v24.1.0.3 的列命令下限、突发完成和总线方向切换](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/dram_interface.cc#L361-L437)
 
