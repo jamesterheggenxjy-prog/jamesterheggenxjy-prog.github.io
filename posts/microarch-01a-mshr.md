@@ -139,6 +139,29 @@ gem5 将这两种容量分别暴露为 `mshrs` 和 `tgts_per_mshr`。它的经�
 目标列表会把 `needsWritable` 置位。第一次下行请求就按同组等待者的需求申请可写副本，回包取得写权后可以处理两笔请求。本题因此只有一轮下行事务。改变的是包构造时已经知道哪些请求的需求。
 :::
 
+### 数据已经返回，为什么第二条加载还要等 {#mshr-invalidating-response}
+
+把 W2 换回普通的 R2。两条加载都取 `0x1044` 的四个字节，所需数据也完全相同。假设它们已经合并进上层缓存的同一项 MSHR，`targets` 的顺序是 `[R1, R2]`，`deferredTargets` 为空。现在只改变下层回包的类型。在 gem5 v24.1.0.3 的经典缓存模型中，普通读回包和 `ReadRespWithInvalidate` 都可以带数据，不过后者还携带这次缓存副本要失效的信息。
+
+这种回包可以出现在两级缓存配合处理一致性探测时。设下层已经为 R1 发出读请求，又收到同一行的失效探测。若该探测按模型的顺序排在先前的读事务之后，下层可把探测保存在它自己的 MSHR，等读数据返回再处理。`postInvalidate` 标记表示这份正在等待的副本会被随后的事务撤销。下层处理先前的读取时，可以将向上返回的普通 `ReadResp` 改成 `ReadRespWithInvalidate`，把这条信息随数据一起传上去。这里的命令名及具体处理规则属于 gem5 Classic，其他一致性协议有自己的消息和顺序点。
+
+| 回包到上层后 | 普通 `ReadResp` | `ReadRespWithInvalidate` |
+| --- | --- | --- |
+| 从 `targets` 取出可服务的请求 | R1、R2 都取出 | 先取出队首 R1，R2 留在原表项的 `targets` |
+| 这轮读数据交给谁 | 两条加载都可得到 `0x07060504` | R1 可得到 `0x07060504` |
+| 本轮处理结束 | 无剩余等待者，表项可以释放 | 撤销本轮副本，表项改回待发，R2 要另起一轮读取 |
+
+这里假定没有锁定读改写及其他本地等待者。源码中真正作决定的是上层 `MSHR::extractServiceableTargets()`。在特殊回包分支里，代码先选队首，再跳过余下的 `FromCPU` 项；若本地队列中还有探测目标，可以取出探测目标以推进一致性处理。本例的 R2 从头到尾都留在 `targets`，没有进入用于等待额外条件的 `deferredTargets`。回包服务结束后，`BaseCache::recvTimingResp()` 会检查表项是否还有工作。表项有 R2，因此继续保留，并通过 `markPending()` 重新参与下行发送。R2 需要的是经过失效后的新一轮取数。若本轮旧值为 `0x07060504`，下一轮合法返回该位置的新值 `0x0b0a0908`，两条加载的结果就可以不同。也可能没有任何写入改变这些字节，两次结果相同，但仍要按新的事务取得数据。
+
+由此可以区分三个时刻：下级读回包到达、某个等待者收到结果、该 MSHR 表项释放。普通回包在本题可以一次清空等待者。带失效的回包仍能让 R1 向前走，而 MSHR 的生命周期延长到 R2 的下一轮。若只统计表项分配次数，本例还是一次；若数上层成功交给下级的取数事务，则从一轮变成两轮。
+
+::: details 练习｜只剩 R1 时还会重发吗
+
+删去 R2，并且本地没有其他等待者，回包仍是 `ReadRespWithInvalidate`。R1 能否读到旧值？该缓存能否用这份副本直接服务下一条稍后才到达的加载？
+
+R1 可以由本次回包服务。处理完失效后，本地没有可继续使用的副本，也没有现存的第二笔等待者需要重发。若后来才到达一条新的加载，而且没有其他事务已经把行填回来，它会另行发起读取。
+:::
+
 ### 取得写权限后，哪些字节真正变了 {#mshr-write-byte-trace}
 
 把 R1、W2 与后到的读放回同一条时间线。沿用第 80 周期只收到可读副本的情形，随后在第 100 周期拿到写权限。下表的字节按地址从低到高排列，只列出块 A 中被访问的两个范围。假设没有其他写入或失效，而且新到的读在 W2 完成后才能取得这一版数据。
@@ -395,6 +418,7 @@ R2 直接从本级取出偏移 36 至 39，此时 A 的 MSHR 表项已经释放�
 - [gem5 v24.1.0.3 的等待者分流与权限提升](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/cache/mshr.cc#L348)
 - [gem5 v24.1.0.3 构造下行包、拒绝后丢包及接受后标记在途](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/cache/base.cc#L1769-L1816)
 - [gem5 v24.1.0.3 的回包处理与延后请求重发](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/cache/base.cc#L526)
+- [gem5 v24.1.0.3 带失效标记的返回怎样筛选等待者](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/cache/mshr.cc#L510-L555) · [向上层传递失效并更新本地副本](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/cache/cache.cc#L825-L889)
 - [gem5 经典缓存的组织](https://www.gem5.org/documentation/general_docs/memory_system/classic_caches/)
 - 图 1、图 2 来自 Djordje Kovacevi 的 gem5 内存系统文档，本站版本转为灰度、补白底与边距，图 2 截取原图的 MSHR 部分。[原文与原图](https://www.gem5.org/documentation/general_docs/memory_system/gem5_memory_system/#mshr-and-write-buffer-queues) · [原站 MIT 许可](/microarch/gem5-website-license.txt)
 - [gem5 v24.1.0.3 的 QueueEntry 和等待者字段](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/queue_entry.hh#L57-L114)
