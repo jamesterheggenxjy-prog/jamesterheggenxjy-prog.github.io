@@ -296,6 +296,68 @@ B 的行准备在 A 传完前已经结束。计算 B 的最早列读时，要取
 
 此题把 A 先于 B 发列读写进调度条件。若允许控制器重新选择顺序，就必须先给出新的命令安排，再检查每个 bank 的约束和数据区间是否冲突；不能直接把旧表中的完成时刻搬过去。不同 bank 能重叠行准备，通道上仍只有题设的一条数据总线。
 
+#### 两次读都命中打开行，为什么还要看存储体组 {#memory-bank-group}
+
+一个 rank 中的 bank 可以各自保持打开的行。带 **bank group（存储体组）** 的 DRAM 接口还对同组的连续命令施加额外时序约束。所以「两个请求位于不同 bank」只说明它们有不同的行缓冲，还不能决定两条列读命令的间隔。gem5 v24.1.0.3 给每个 bank 记录 `bankgr`。建立 rank 时，对启用了存储体组的配置，模型以 `bank % bank_groups_per_rank` 赋值。发出一条 `RD` 后，模型为同 rank 的同组 bank 使用 `tCCD_L` 更新下一次读命令的最早时刻。异组走较短的突发间隔路径。`rdAllowedAt` 保留已有约束和新下限中较晚的一个。
+
+沿用[通道交织例题](#memory-channel-interleave)的 128 B 配置。现在为每个 rank 的四个 bank 设置两个组，bank 0、2 属于组 0，bank 1、3 属于组 1。三个候选地址都落在通道 0、rank 0 的第 1 行。设它们各自的 bank 已经打开第 1 行，互连和命令端口都没有其他竞争。下表的两个 B 地址分别用于独立的运行。A 在第 2 周期发 `RD`。取到首批数据的延迟是 4 周期，每个突发占 4 周期，同组列读间隔取 6 周期。这些数字是教学题设，具体器件的时序参数要查相应配置。
+
+| 请求 | 地址 | bank | 组 | 最早的 `RD` | 数据总线占用 |
+| --- | --- | ---: | ---: | ---: | --- |
+| A，固定先发 | `0x1600` | 3 | 1 | 2 | `[6, 10)` |
+| B，和 A 同组 | `0x1200` | 1 | 1 | 8 | `[12, 16)` |
+| B，和 A 异组 | `0x1400` | 2 | 0 | 6 | `[10, 14)` |
+
+从总线看，A 占用到第 10 周期，B 最早可在第 6 周期发 `RD`，这样它的数据将从第 10 周期开始。异组没有更晚的限制，结果就是第 6 周期。同组则要求 B 的 `RD` 至少等到 `2 + 6 = 8`，因此数据总线在 `[10, 12)` 之间空了两拍。这里的空隙来自命令间隔，与 B 的行是否打开无关。两种运行的行命中数相同，只看命中率无法解释完成时刻的差异。
+
+下面的 C11 模型把总线的最早时刻、同组列命令的下限和请求自身的准备时刻取最大值。最后一个例子保持同组，但让 B 到第 9 周期才准备好，便可看出哪项约束最终决定发出时刻。它只演算两条已排序的读命令，省略刷新、rank 切换和读取之外的命令。
+
+```c
+#include <stdio.h>
+
+static unsigned later(unsigned a, unsigned b)
+{
+    return a > b ? a : b;
+}
+
+static void read_second(unsigned bank, unsigned ready)
+{
+    const unsigned first_bank = 3, first_rd = 2;
+    const unsigned burst = 4, read_latency = 4, same_group_gap = 6;
+    const unsigned group = bank % 2;
+    const unsigned first_data_end = first_rd + read_latency + burst;
+    const unsigned bus_limit = first_data_end - read_latency;
+    const unsigned gap = group == first_bank % 2 ? same_group_gap : burst;
+    const unsigned group_limit = first_rd + gap;
+    const unsigned rd = later(ready, later(bus_limit, group_limit));
+    const unsigned data = rd + read_latency;
+
+    printf("bank=%u group=%u ready=%u RD=%u data=[%u,%u)\n",
+           bank, group, ready, rd, data, data + burst);
+}
+
+int main(void)
+{
+    read_second(1, 2);
+    read_second(2, 2);
+    read_second(1, 9);
+    return 0;
+}
+```
+
+```text
+bank=1 group=1 ready=2 RD=8 data=[12,16)
+bank=2 group=0 ready=2 RD=6 data=[10,14)
+bank=1 group=1 ready=9 RD=9 data=[13,17)
+```
+
+::: details 练习｜两个候选都能命中打开行，先服务谁能填上空隙
+
+固定 A 在第 2 周期发出。现在 `0x1200` 和 `0x1400` 都已就绪，并允许调度器选择它们的先后。如果希望紧接着 A 就有数据传输，应先发哪一个？再发另一个时，最早是第几周期？
+
+先向组 0 的 bank 2 在第 6 周期发出 `RD`，它占用 `[10, 14)`。之后向组 1 的 bank 1 发 `RD`，与 A 的同组间隔最早到第 8 周期，但与刚发出的异组请求还要隔 4 周期，所以最早在第 10 周期发出，数据占用 `[14, 18)`。三个请求都命中打开行，调换服务顺序让这三段突发能够连续占用总线。
+:::
+
 #### 写完转读，为什么总线空着还要等
 
 沿用一条共享数据总线，将 A 改为列写，仍在第 2 周期发命令。设写命令到首批数据延迟为 2 周期，读命令到首批数据延迟仍为 4 周期，两种突发都占 4 周期。B 所在的行到第 4 周期准备好。另设本题从写数据传完到读数据开始至少要空 3 周期，以便数据总线从控制器发送切换到 DRAM 发送。这些数字是题设。
@@ -621,6 +683,7 @@ B0 在 `[0, 4)`。A0 到达时还需等一周期，随后在 `[4, 8)` 完成服�
 ## 参考文献
 
 - [gem5 v24.1.0.3 通道地址范围的交织配置](https://github.com/gem5/gem5/blob/v24.1.0.3/src/python/gem5/components/memory/memory.py#L135-L158) · [控制器内的本地地址与 DRAM 解码](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/dram_interface.cc#L770-L846)
+- [gem5 v24.1.0.3 的 bank group 编号](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/dram_interface.cc#L1044-L1061) · [列命令后的同组与异组时间约束](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/dram_interface.cc#L392-L443)
 
 - [gem5 v24.1.0.3 的列命令下限、突发完成和总线方向切换](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/dram_interface.cc#L361-L437)
 
