@@ -45,6 +45,7 @@ bookTitle: 微架构安全
 4. [缓存未命中后如何合并请求](./microarch-01a-mshr.md)
    - [沿主例数一数槽位](./microarch-01a-mshr.md#mshr-capacity-trace)
    - [读请求发出后，同一行又来了写请求](./microarch-01a-mshr.md#mshr-read-then-write)
+   - [数据已经返回，为什么第二条加载还要等](./microarch-01a-mshr.md#mshr-invalidating-response)
    - [取得写权限后，哪些字节真正变了](./microarch-01a-mshr.md#mshr-write-byte-trace)
    - [下一级拒收以后，重试还会发原来的包吗](./microarch-01a-mshr.md#mshr-send-retry)
    - [跨行加载的两部分可以各走一条路](./microarch-01a-mshr.md#mshr-split-load)
