@@ -99,6 +99,7 @@ bookTitle: 微架构安全
    - [同一页的 A、D 位怎样变化](./microarch-02a-translation.md#sv39-ad-bits)
    - [换成大页以后，哪些读取还要遍历](./microarch-02a-translation.md#sv39-tlb-reach)
    - [ASID 交给另一套页表时，要清掉哪些翻译](./microarch-02a-translation.md#sv39-asid-reuse)
+   - [一页改成只读后，另一个核什么时候不能再写](./microarch-02a-translation.md#x86-mprotect)
    - [两次页表更新先后到达，CPU 怎样补齐失效](./microarch-02a-translation.md#x86-tlb-generation)
    - [同一张页表，为什么两个线程的读写权限可以不同](./microarch-02a-translation.md#x86-pkru)
    - [虚拟机里的加载要查几次页表](./microarch-02a-translation.md#sv39-two-stage)
