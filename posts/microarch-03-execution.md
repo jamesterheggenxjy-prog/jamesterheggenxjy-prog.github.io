@@ -225,6 +225,84 @@ I2 的旧目的 P20 是 I0 的新目的。先撤销 I2，`x5` 才回到 I0 建�
 B1 建立快照时，P22 已经是 `x5` 的当前物理版本。它的生产者比分支 B1 老，所以即使加法尚未写回，恢复后也保留对 P22 的依赖。P23 分配在两条分支之后，因此进入两份分配位图。B0 错误时，整段年轻指令连同 B1 的检查点一并失效。只看空闲表无法判断该保留哪条依赖，只恢复映射又无法收回被撤销的物理目的。两份状态须按同一个分支边界恢复。
 :::
 
+### 两条分支先后预测错误，物理寄存器怎样回收 {#ooo-nested-recovery}
+
+上一题的两种情况各自只纠错一次。现在把它们接起来：B1 先发现误预测，前端改向 B1 的正确目标；这段新路径尚未退休，B0 随后也发现误预测。因为 B0 比 B1 老，B1 的正确路径对 B0 而言仍是错误路径。关键是跟踪 P23：它在 B1 第一次纠错时已经归还，还会留在 B0 的分配记录里吗？
+
+继续使用前一题的编号。B0 之后、B1 之前的指令分得 P22，B1 之后的指令分得 P23。重命名级给每条待解析分支保存自己的分配位图，位的位置是物理寄存器编号。在这两个分配发生后，B0 的位图含 P22、P23，B1 的位图只含 P23。当执行级带着 B1 的标签报告误预测，重命名级用该标签读出 B1 的位图，得到这次要回收的掩码。它通过两条更新路径写回状态。
+
+| 写到哪里 | B1 纠错时怎样更新 | 原因 |
+| --- | --- | --- |
+| 空闲表 | 把待回收掩码并入空闲表，P23 变空闲 | 允许后续指令重新分配 P23 |
+| 仍有效的 B0 分配位图 | 清掉待回收掩码里的位，留下 P22 | B0 后续纠错时只应回收还未归还的位置 |
+| 推测映射表 | 恢复 B1 的映射快照，`x5→P22`、`x9→P9` | 保留 B1 之前的物理版本 |
+
+对照 BOOM v3 的固定版本，`br_deallocs` 是从误预测分支标签选出的回收掩码。它参与更新 `free_list`。已有的分支分配记录会先与 `~br_deallocs` 相与，排除已回收的位，再并入该次更新认定的新分配。新建的分支位图则取同一重命名组中位于该分支之后的分配掩码。这里逐步假定各次重命名与恢复发生在不同拍，省去了同组槽位和提前选寄存器的细节。
+
+| B1 纠错后接下来发生什么 | B0 纠错前的位图 | B0 纠错时归还的位置 |
+| --- | --- | --- |
+| 没有新指令占用 P23 | `{P22}` | 只归还 P22，P23 此时已经空闲 |
+| B1 改向后的加法再次分得 P23 | `{P22, P23}` | 两个都归还，这次 P23 属于后一条加法 |
+
+两种情况最终有相同的空闲位，但回收时送出的掩码不同。第一种情况下，如果 B0 的位图没清掉 P23，就会把已经空闲的寄存器再作为回收项提交。即使按位并入后空闲位仍为 1，这笔回收也不满足接口的条件。源码有断言检查回收掩码与已有空闲位置是否重叠。第二种情况下，P23 被真实重新分配，才应该再次出现在待回收集合。这里关注的是分配归属，旧的寄存器数据无须因回收立即清零。
+
+下面的 C11 模型只保存 P22、P23 这两位。把两位以真实编号放进掩码，可以直接核对“空闲表取或、外层记录清位、再次分配时置位”三步。运行时还会检查同一次回收不能包含已经空闲的位置。
+
+```c
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static const uint32_t P22 = UINT32_C(1) << 22;
+static const uint32_t P23 = UINT32_C(1) << 23;
+
+static void reclaim(uint32_t *free_list, uint32_t returned)
+{
+    assert((*free_list & returned) == 0);
+    *free_list |= returned;
+}
+
+static void trace(bool reuse)
+{
+    uint32_t free_list = 0;
+    uint32_t outer = P22 | P23;
+    const uint32_t inner = P23;
+
+    reclaim(&free_list, inner);
+    outer &= ~inner;
+    if (reuse) {
+        assert(free_list & P23);
+        free_list &= ~P23;
+        outer |= P23;
+    }
+
+    printf("reuse=%d: B0 returns P22=%d P23=%d\n", reuse,
+           (outer & P22) != 0, (outer & P23) != 0);
+    reclaim(&free_list, outer);
+    assert(free_list == (P22 | P23));
+}
+
+int main(void)
+{
+    trace(false);
+    trace(true);
+    return 0;
+}
+```
+
+```text
+reuse=0: B0 returns P22=1 P23=0
+reuse=1: B0 returns P22=1 P23=1
+```
+
+::: details 练习｜如果只有 B1 错了，B0 的分配位图还有什么用
+
+B1 纠错后重新分配了 P23，但随后 B0 也解析完毕，预测正确。此时 P22、P23 应当由 B0 的分配记录立即归还吗？
+
+不用归还。两条指令此时仍在正确路径上，可能尚未写回，也可能还有年轻指令等待它们的结果。B0 正确解析只表示它无需再依靠这份检查点回滚。物理寄存器随后仍沿正常退休和旧目的回收规则管理。
+:::
+
 安全讨论中，提前执行而最终未退休的操作可以属于**瞬态执行**。如果一个已被撤销的操作此前就发出了访存，是否完成了填充，或恢复后是否仍保留影响，要查相应实现与时序。ROB 的异常边界只给出架构保证。要判断受影响的硬件状态，还应结合[缓存未命中与填充](./microarch-01a-mshr.md#mshr-trace)的实际事件。比如，要解释后续读取变快，需要说明先前的请求确实导致了有效填充，而且该行仍能被之后的访问使用。
 
 ### 两条加载都出错时，先报告哪一条 {#ooo-oldest-exception}
@@ -497,6 +575,7 @@ I2 的旧源变为 P20，新目的仍是 P22。I3 等 P22，P22 又等 I0 写回
 
 - [BOOM 流水线总体结构与阶段](https://docs.boom-core.org/en/latest/sections/intro-overview/boom-pipeline.html)
 - [BOOM 重命名、忙表、空闲表和恢复](https://docs.boom-core.org/en/latest/sections/rename-stage.html)
+- [BOOM v3 固定版本的空闲表，分支分配记录与回收掩码](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/exu/rename/rename-freelist.scala)
 - [BOOM 发射队列与唤醒机制](https://docs.boom-core.org/en/latest/sections/issue-units.html)
 - [BOOM v3 年龄有序队列的槽与端口选择](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/exu/issue-units/issue-unit-age-ordered.scala#L105-L125)
 - [BOOM 发射槽原图](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/docs/figures/issue_slot.png) · [BSD 3-Clause 许可](/microarch/boom-license.txt)
