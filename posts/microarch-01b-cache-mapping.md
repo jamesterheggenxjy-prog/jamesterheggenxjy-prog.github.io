@@ -204,6 +204,90 @@ Linux v6.12 的 MIPS 地址分配代码给出了具体的放置方法。需要�
 
 这样，第一次选路的差异会在下一次读取时变成一次额外的未命中。如果再次读取的是 D，结果恰好反过来。精确 LRU 必须区分四路的 $4! = 24$ 种先后顺序，因此仅用定长二进制编码至少需要 5 位。树形方案只保存 3 个方向位，代价是不同访问顺序可能得到同一份树状态。这里比较的是替换状态的表示，实际实现还要考虑更新电路和时序。
 
+### 连续扫过新数据时，怎样保住反复读取的行 {#cache-rrip}
+
+树形伪 LRU 改变的是记录访问先后的方式。还有一个可以单独选择的规则：一条新行第一次装进缓存时，要给它多大的保留机会？例如，程序反复读取两个索引块，中间会顺序处理一批只读一次的记录。按 LRU 的规则，每一条刚装进来的记录都是最新访问的，接连装入的记录足以把索引块挤出去。下面用 RRIP（Re-Reference Interval Prediction，再引用间隔预测）演算同一组的替换，它让装入和命中采用不同的状态更新。
+
+仍用四路组相联，64 组、64 字节一行。令 A 至 H 的块地址依次为 `0x0080`、`0x1080`、`0x2080`、`0x3080`、`0x4080`、`0x5080`、`0x6080`、`0x7080`，组号都是 2。标签比较仍用来判断命中，替换逻辑则从每一路读取有效位和两位 **RRPV**，也就是再引用预测值。0 表示预计较快复用，3 表示预计很久以后才会用到。数值用于相对排序，既不是周期数，也不会随时钟自动增长。
+
+以 gem5 v24.1.0.3 的 `RRIPRP` 为例，把 `hit_priority` 打开，采用下面的两位 SRRIP 规则。该版本默认关闭命中优先，默认配置下命中会把计数饱和减一，本题的命中则直接清零。
+
+| 事件 | 替换状态如何更新 |
+| --- | --- |
+| 命中 | 将该路的 RRPV 写成 0，其他路保持原值。 |
+| 未命中且有无效路 | 选用一条无效路，填充后将其 RRPV 写成 2。 |
+| 未命中且四路都有效 | 先找最大 RRPV，平手选候选列表里第一路。若最大值还小于 3，就把所有候选同时增加 `3 − 最大值`。选中的一路被替换，新行的 RRPV 写成 2。 |
+
+一次 MISS 要区分两个写入动作。调高旧行的值发生在选牺牲行时，写入新行的 2 发生在填充时。题设串行访问，每次填完才开始下一次访问，候选列表按路号排列。先访问 `A B C D A B`，使四路从左到右为 `A:0 B:0 C:2 D:2`，再连续访问 E、F、G、H。每个冒号后的数都是填充完成后的 RRPV。
+
+| 访问 | RRIP 换出 | RRIP 四路的下一状态 | 精确 LRU 换出 |
+| --- | --- | --- | --- |
+| E | C | `A:1 B:1 E:2 D:3` | C |
+| F | D | `A:1 B:1 E:2 F:2` | D |
+| G | E | `A:2 B:2 G:2 F:3` | A |
+| H | F | `A:2 B:2 G:2 H:2` | B |
+
+E 到来之前最大值为 2，因此四路先各加 1。C 与 D 同为 3，按路号取 C，E 填入这一位置后值为 2。紧接着 F 可以直接用 D 的位置，无须再增大其他路的 RRPV。G 到来时，E、F 又比 A、B 更容易被换出。四个新块都未命中，但后来重读 A、B 时，本题的 RRIP 都命中，LRU 则都未命中。结果来自 RRPV 的插入值和命中规则，以及 A、B 在扫描前已经被重读过。
+
+下面的 C11 模型核对同一条访问序列。数组下标就是路号，块名在这里代替已经提取的标记。`victim` 的平手判定保留较早选中的路。模型只统计扫描后的两次重读，也打印每次填充选中的行。
+
+```c
+#include <stdio.h>
+
+enum { WAYS = 4 };
+struct Way { char tag; unsigned rrpv; };
+
+static int access(struct Way ways[WAYS], char tag)
+{
+    for (unsigned i = 0; i < WAYS; ++i) {
+        if (ways[i].tag == tag) {
+            ways[i].rrpv = 0;
+            return 1;
+        }
+    }
+
+    unsigned victim = 0;
+    for (unsigned i = 0; i < WAYS; ++i) {
+        if (!ways[i].tag) {
+            victim = i;
+            break;
+        }
+        if (ways[i].rrpv > ways[victim].rrpv) victim = i;
+    }
+
+    if (ways[victim].tag) {
+        const unsigned age = 3 - ways[victim].rrpv;
+        for (unsigned i = 0; i < WAYS; ++i) ways[i].rrpv += age;
+        printf("%c replaces %c\n", tag, ways[victim].tag);
+    }
+    ways[victim] = (struct Way){tag, 2};
+    return 0;
+}
+
+int main(void)
+{
+    struct Way ways[WAYS] = {0};
+    for (const char *p = "ABCDABEFGH"; *p; ++p) access(ways, *p);
+    const int hit_a = access(ways, 'A');
+    const int hit_b = access(ways, 'B');
+    printf("reread: A=%d B=%d\n", hit_a, hit_b);
+    return 0;
+}
+```
+
+```text
+E replaces C
+F replaces D
+G replaces E
+H replaces F
+reread: A=1 B=1
+```
+
+::: details 练习｜扫描再多一个块，哪条旧行先被换出
+
+从 H 刚填充后的状态开始，在重读 A、B 前先读同组的 I。四路现在都是 2，统一加 1 之后都是 3。按题设的平手规则，I 会替换路 0 的 A。这里的保留效果有明确条件，扫描变长或者改变命中时机，原来的工作集仍可能被替换。
+:::
+
 ## 用 C 跟踪每路的字段 {#cache-model}
 
 下面的 C11 程序从空缓存开始，依次读取 A、B、A、C、B。读请求只有在完成填充后才进入下一轮。后端有三个 64 字节块，每块在偏移 8 至 11 放入表中的四字节值。用同一串地址分别运行 LRU 和 FIFO，两次运行都从空缓存开始。
@@ -365,6 +449,8 @@ FIFO
 - [gem5 组索引的说明](https://www.gem5.org/documentation/general_docs/memory_system/indexing_policies/)
 - [gem5 v24.1.0.3 的 LRU 源码](https://raw.githubusercontent.com/gem5/gem5/v24.1.0.3/src/mem/cache/replacement_policies/lru_rp.cc)
 - [gem5 对 FIFO 和 Tree-PLRU 等替换策略的说明](https://www.gem5.org/documentation/general_docs/memory_system/replacement_policies/)
+- [Jaleel 等，RRIP 的插入、命中与替换规则](https://jaleels.org/ajaleel/publications/isca2010-rrip.pdf)
+- [gem5 v24.1.0.3 的 RRIP 状态更新和牺牲行选择](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/cache/replacement_policies/brrip_rp.cc) · [配置参数](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/cache/replacement_policies/ReplacementPolicies.py)
 - 图 1 由 Chop0 绘制，本页版本改为灰度、白底，缩放尺寸并加留白，同样使用 CC BY-SA 4.0。[原图](https://commons.wikimedia.org/wiki/File:Set-associative_cache.png) · [许可文本](https://creativecommons.org/licenses/by-sa/4.0/)
 
 <nav class="article-nav" aria-label="系列文章导航">
