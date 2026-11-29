@@ -59,6 +59,7 @@ bookTitle: 微架构安全
    - [失效确认比目录回复先到怎么办](./microarch-01f-coherence.md#mesi-ack-arrival)
    - [目录记着共享者，它却已经换出了这条行](./microarch-01f-coherence.md#mesi-stale-sharer)
    - [MOESI 怎样处理多个核读取同一条脏行](./microarch-01f-coherence.md#moesi-owned)
+   - [两个核心怎样原子地增加同一个计数器](./microarch-01f-coherence.md#coherence-lrsc)
    - [两个地址都一致，为什么还会读到两个旧值](./microarch-01f-coherence.md#coherence-store-buffering)
    - [怎样证明栅栏排除了两个旧值](./microarch-01f-coherence.md#coherence-fence-order)
    - [生产者怎样用就绪标志发布数据](./microarch-01f-coherence.md#coherence-release-acquire)
