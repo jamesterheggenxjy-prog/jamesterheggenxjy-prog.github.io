@@ -277,6 +277,30 @@ SMT4, charge per selected task: 1500 us
 如果第二段一直空闲的两侧里有一侧队列已经变空，第二段的强制空闲数就从 2 降为 1，两项累计增量分别变为 8 ms 和 2 ms。从外面仍能看到两侧空闲，归账的差异来自运行队列里是否有任务因配对约束而被推迟。
 :::
 
+### 从两次读数能看出哪一侧在等吗 {#core-forceidle-proc}
+
+把前面的归账例题放到 Linux 提供的文件里看。对一个多线程进程，用 `/proc/<TGID>/task/<TID>/` 选中要看的线程。Linux v6.12 的 `sched` 文件在编入核心调度并启用调度统计时，可以显示 `core_forceidle_sum`。这是该线程自统计起点以来被记入的强制空闲时间。源码内部按纳秒累加，`sched` 用十进制毫秒输出，`3.000000` 表示 3 ms。字段缺失时，需要先核对内核配置和调度统计状态。
+
+同目录下的 `schedstat` 给出三项整数，依次是线程累计运行时间、在运行队列上的累计等待时间和被调度运行的次数。前两项以纳秒为单位。运行队列等待覆盖线程已就绪但尚未被调度的时间，其中也可能包含普通优先级竞争。对于编入此接口但调度信息未启用的 Linux v6.12，内核可返回 `0 0 0`。读这两种文件时需要同时确认功能是否启用、两次读数是不是同一个线程实例，以及期间有没有重置统计。
+
+仍看 A0 在 CPU 0 运行、B0 在 CPU 4 等待的 3 ms。现在把读数窗口放宽，覆盖 B0 随后的首次运行。下面是两次构造的读数。假定这段强制空闲已完成归账，A0 与 B0 的身份保持不变。
+
+| 读取对象 | 区间开始 | 区间结束 | 这项增量说明什么 |
+| --- | --- | --- | --- |
+| A0 的 `sched`，`core_forceidle_sum` | `7.250000` | `10.250000` | A0 被归记 3 ms 的同核强制空闲 |
+| B0 的 `schedstat` | `18000000 5000000 12` | `18200000 8800000 13` | 已入账的队列等待增加 3.8 ms，此后多运行了一次，累计运行时间增加 0.2 ms |
+
+两行不能直接对应成 A0 让 B0 多等了 3.8 ms。A0 的计数描述**调度器把哪段同核空闲归给了谁**，里面没有受阻任务的编号。B0 的计数描述**它自己已经入账的就绪等待**，没有列出每段等待的原因或具体发生在哪个 CPU。尤其是 `run_delay` 在调度记账点更新，末次读取看见的增量可以包含从窗口之前就开始的等待。要把两项增量放到同一条时间线上，还需下面的事件记录。
+
+若要把等待归到一个实际的配对决策，应把统计差值和逐事件记录放在一起读。先用同核拓扑确认 CPU 0、4 是同一物理核心的两个逻辑 CPU，再在 `sched_switch` 记录里核对 A0 的运行区间和 CPU 4 进入空闲的区间。要区分自然空闲和强制空闲，还需要 B0 当时确实在该侧就绪的证据。可结合 `sched_wakeup`、`sched_migrate_task` 和前后的切换记录跟踪它的位置与状态。仅看到 idle 与一次唤醒消息，还不足以说明那条线程一直留在原队列。最后核对同核任务的 cookie 和其他候选，才可以把等待与前面推导的配对规则对应起来。
+
+::: details 练习｜线程一直在排队，读数为什么可以暂时不变
+
+在一个短窗口内，CPU 4 一直处于强制空闲，B0 已在其队列上等候，而且到窗口结束尚未被调度，也未迁移。连续两次读 `schedstat` 都看到相同的第二项。这能排除 B0 正在等待吗？
+
+不能。此时尚未发生能让这段等待入账的事件。读到的是累计的已入账时间。需要结合同一窗口中的调度事件，或在 B0 后来运行、队列等待完成归账后的读数，确认这段等待怎样进入累计值。
+:::
+
 ### 空出一侧后，吞吐会少一半吗 {#core-throughput}
 
 选同一个物理核心，观察 3 ms。两个任务都持续就绪，频率固定为 2 GHz。每个任务都反复运行相同的工作，每完成一份工作需要退休 100 万条指令。先用一组教学数据对照核心调度允许配对和强制空闲时的结果。
@@ -378,6 +402,7 @@ Linux v6.12 文档把 IRQ、系统调用和 VMEXIT 列为这项调度的保护�
 - [Linux v6.12 调度源码，同核逻辑 CPU 的联合选择](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/core.c#L5778-L5834)
 - [Linux v6.12 调度源码，比较各侧的当前任务并请求重新调度](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/core.c#L5836-L5896)
 - [Linux v6.12 核心调度的强制空闲归账](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/core_sched.c#L223-L270)
+- [Linux v6.12 的 `/proc/.../sched` 格式化](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/debug.c) · [线程的 `schedstat` 接口](https://github.com/torvalds/linux/blob/v6.12/fs/proc/base.c) · [就绪等待的归账点](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/stats.h)
 - [Linux v6.12 将归账时间累加到任务统计](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/cputime.c#L216-L228)
 - [Linux 的 CPU 拓扑接口定义](https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-devices-system-cpu)
 
