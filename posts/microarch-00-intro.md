@@ -161,6 +161,7 @@ bookTitle: 微架构安全
    - [一个物理地址怎样先选通道，再选行](./microarch-06b-memory-queue.md#memory-channel-interleave)
    - [一个读包跨两个存储体，要等哪一半](./microarch-06b-memory-queue.md#memory-split-bank-response)
    - [两个存储体怎样共用一条数据总线](./microarch-06b-memory-queue.md#memory-bank-overlap)
+   - [两次读都命中打开行，为什么还要看存储体组](./microarch-06b-memory-queue.md#memory-bank-group)
    - [写队列积满到什么程度，读请求要让路](./microarch-06b-memory-queue.md#memory-write-drain)
    - [刷新怎样打断一次本来会命中打开行的读取](./microarch-06b-memory-queue.md#memory-refresh)
    - [另一个存储体的写入怎样拖延刷新](./microarch-06b-memory-queue.md#memory-refresh-write)
