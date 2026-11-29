@@ -521,6 +521,63 @@ hart 0 retry SC=0, counter=12
 覆盖整行时，观察到的写入与保留集合重叠，SC 必须失败。只覆盖四字节时，这次写入没有命中保留集合，仅凭该写入和同一缓存行这两个条件，无法推出 SC 必须失败，也无法保证成功。先确定处理器的保留范围，再用访问地址判断冲突。
 :::
 
+### 一条 AMOADD 怎样读出旧值并写入新值 {#coherence-amoadd}
+
+如果要做的运算已经由指令提供，可以让硬件在一次原子操作中完成读、加和写。还是两个 hart 对同一个计数器各加一，初值为 10。两边都执行下面的 RV64 指令，`a0` 指向四字节对齐的计数器。
+
+```asm
+    li        t1, 1
+    amoadd.w  t0, t1, (a0)
+```
+
+`a0` 提供地址，`t1` 的低 32 位提供增量。指令在该地址读出旧字，把它与增量相加，低 32 位写回原地址。返回给 `t0` 的是**旧值**，在 RV64 上按 32 位符号扩展。把目的寄存器改成 `zero` 可以丢弃旧值，计数器仍会更新。正常完成的 `amoadd.w` 无需像上节那样由程序检查状态并重试。
+
+### 谁取得写权限，谁执行加法
+
+gem5 v24.1.0.3 的经典缓存支持一条可供查阅的数据路径。下图从 RISC-V 指令译码开始，画到请求由缓存行满足时的数据更新。
+
+![gem5 经典缓存命中时，计数器地址和加法随请求传入缓存，旧字放入返回包，新字写入缓存行](/microarch/gem5-cache-amo.svg)
+
+译码器为 `amoadd.w` 生成带加法操作的请求。请求中附带地址、宽度和加法操作对象。这个对象保存了增量，缓存可以在找到对应数据后对它调用。经典缓存处理 `SwapReq` 时要具备对该行的可写权限，缺少权限要先向下游取得。进入满足请求的路径后，它用块内偏移定位四字节计数器，先把旧数据复制进返回包，再调用加法对象修改行里的数据。因此，返回包里是更新前的字，行中已保存更新后的字。这个例子中的加法发生在满足请求的一端。其他实现可以把运算放在不同位置，ISA 只约束程序可观察到的原子结果。
+
+假定 hart 0 先完成，缓存行里原先是 10。hart 0 的返回包先取走 10，所在行更新成 11。hart 1 之后取得写权限，凭一致性协议取得该行的新数据。它从 11 开始运算，返回 11，写入 12。如果 hart 1 先完成，两个返回值的归属互换。两个 hart 同时发起请求也不能各从旧值 10 独立完成更新。
+
+| 先完成的 hart | hart 0 的 `t0` | hart 1 的 `t0` | 最终计数器 |
+| --- | ---: | ---: | ---: |
+| 0 | 10 | 11 | 12 |
+| 1 | 11 | 10 | 12 |
+
+### 在 C 中使用返回的旧值
+
+C11 的 `atomic_fetch_add_explicit` 同样返回修改前的值。可以用该值为工作项分配编号。下面在一个线程里依次执行两次，便于核对返回值。实际并发调用时，先完成的一方取得 10，随后的一方取得 11。C11 规定操作语义，使用哪条机器指令由编译器和目标平台决定。
+
+```c
+#include <stdatomic.h>
+#include <stdio.h>
+
+int main(void)
+{
+    atomic_uint next = 10;
+    unsigned first = atomic_fetch_add_explicit(&next, 1u, memory_order_relaxed);
+    unsigned second = atomic_fetch_add_explicit(&next, 1u, memory_order_relaxed);
+    unsigned next_id = atomic_load_explicit(&next, memory_order_relaxed);
+    printf("IDs: %u, %u; next: %u\n", first, second, next_id);
+    return 0;
+}
+```
+
+```text
+IDs: 10, 11; next: 12
+```
+
+这里的 `memory_order_relaxed` 仍保证对 `next` 的更新是原子的。编号可以交给各线程作为独立索引。若其他线程希望把计数器的变化当成“对应结果已经写好”的通知，还要建立对结果数据的可见顺序。后文[发布数据的例题](#coherence-release-acquire)就用一个具体的标志推导这个条件。
+
+::: details 练习｜两个 hart 分别增加 2 和 3
+初值仍为 10，hart 0 加 2，hart 1 加 3。最终值是多少？两边各可能取得哪个旧值？
+
+最终值是 15。若 hart 0 先完成，hart 0 取到 10，hart 1 取到 12。若 hart 1 先完成，hart 1 取到 10，hart 0 取到 13。要从某一侧的旧值推出另一侧的结果，先确定谁更新了第一次，再按该侧的增量计算。
+:::
+
 ## 发布数据时还需要什么顺序 {#coherence-vs-consistency}
 
 缓存一致性主要回答“同一份数据的多个缓存副本怎样保持可解释”，并为同一地址上的写入确定一致的顺序。内存顺序则回答“程序对不同地址的读写，其他核心可以按什么顺序观察”。一个核心先写数据，再写就绪标志；另一个核心读到标志，并不只靠两条缓存行各自正确，就能推出它也一定读到新数据。还需要符合语言和 ISA 规定的同步关系。
@@ -892,6 +949,8 @@ Prime+Probe 观察的是另一种现象。观察者先占用一组缓存位置�
 - [gem5 v24.1.0.3 的 L2 目录字段和过渡状态](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/ruby/protocol/MESI_Two_Level-L2cache.sm)
 - [RISC-V 的 RVWMO 内存顺序模型](https://docs.riscv.org/reference/isa/unpriv/rvwmo.html)
 - [RISC-V 非特权规范，Zalrsc 的保留集合、条件写入和进展保证](https://docs.riscv.org/reference/isa/_attachments/riscv-unprivileged.pdf)
+- [RISC-V 非特权规范，Zaamo 的操作数、返回值和内存顺序](https://docs.riscv.org/reference/isa/unpriv/a-st-ext.html)
+- gem5 v24.1.0.3 的 AMO 实现。[RISC-V 指令译码](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/arch/riscv/isa/decoder.isa) · [经典缓存对 SwapReq 的处理](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc)
 - [RISC-V Zifencei，数据存储和后续取指的同步](https://docs.riscv.org/reference/isa/unpriv/zifencei.html)
 - [Linux v6.12 RISC-V 指令缓存同步的系统调用入口](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/kernel/sys_riscv.c) · [按地址空间分派](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/mm/cacheflush.c) · [切入时补做同步](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/mm/context.c)
 - [Linux 6.12 动态 DMA 映射指南，收包缓冲区的流式映射与重复使用](https://docs.kernel.org/6.12/core-api/dma-api-howto.html)

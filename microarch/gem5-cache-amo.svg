@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 405" role="img" aria-labelledby="title">
+  <title id="title">gem5 经典缓存中的 AMOADD 请求和旧值返回路径</title>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#3c3c3c"/>
+    </marker>
+  </defs>
+  <rect width="520" height="405" fill="#faf9f6"/>
+  <g stroke="#4a4a4a" stroke-width="1.2">
+    <rect x="34" y="22" width="452" height="70" rx="5" fill="#fff"/>
+    <rect x="34" y="159" width="452" height="219" rx="5" fill="#f0efeb"/>
+    <rect x="63" y="211" width="394" height="41" rx="3" fill="#fff"/>
+    <rect x="63" y="314" width="182" height="38" rx="3" fill="#fff"/>
+    <rect x="275" y="314" width="182" height="38" rx="3" fill="#fff"/>
+    <path d="M105 92 V153 M405 159 V98 M154 252 V308 M366 252 V308" fill="none" marker-end="url(#arrow)"/>
+  </g>
+  <g fill="#232323" font-family="system-ui, 'Microsoft YaHei', sans-serif" text-anchor="middle">
+    <text x="260" y="51" font-size="21" font-weight="600">RISC-V 核心</text>
+    <text x="260" y="76" font-size="16" font-family="monospace">amoadd.w t0, t1, (a0)</text>
+    <text x="115" y="129" font-size="17" text-anchor="start">地址、宽度、加法操作</text>
+    <text x="396" y="129" font-size="17" text-anchor="end">返回旧值</text>
+    <text x="260" y="193" font-size="21" font-weight="600">经典缓存 · 缓存行可写</text>
+    <text x="260" y="238" font-size="18">按块内偏移找到计数器（10）</text>
+    <text x="164" y="285" font-size="16" text-anchor="start">先复制</text>
+    <text x="376" y="285" font-size="16" text-anchor="start">再加一</text>
+    <text x="154" y="339" font-size="17">返回包（10）</text>
+    <text x="366" y="339" font-size="17">缓存行中的新值（11）</text>
+  </g>
+</svg>
