@@ -33,6 +33,7 @@ bookTitle: 微架构安全
    - [同一个数组扫描两遍，为什么第二遍还要取行](./microarch-01-cache.md#locality-second-pass)
 2. [缓存怎样查找和替换一行](./microarch-01b-cache-mapping.md)
    - [四路树形替换怎样选出牺牲行](./microarch-01b-cache-mapping.md#cache-tree-plru)
+   - [连续扫过新数据时，怎样保住反复读取的行](./microarch-01b-cache-mapping.md#cache-rrip)
    - [一级缓存怎样与地址翻译并行](./microarch-01b-cache-mapping.md#cache-vipt)
    - [同一份数据有两个虚拟地址时，写入改了哪一行](./microarch-01b-cache-mapping.md#cache-vipt-alias-store)
    - [操作系统怎样让两个映射落到同一组](./microarch-01b-cache-mapping.md#cache-vipt-coloring)
