@@ -12,7 +12,12 @@
     <rect x="63" y="211" width="394" height="41" rx="3" fill="#fff"/>
     <rect x="63" y="314" width="182" height="38" rx="3" fill="#fff"/>
     <rect x="275" y="314" width="182" height="38" rx="3" fill="#fff"/>
-    <path d="M105 92 V153 M405 159 V98 M154 252 V308 M366 252 V308" fill="none" marker-end="url(#arrow)"/>
+    <g fill="none" marker-end="url(#arrow)">
+      <path d="M105 92 V153"/>
+      <path d="M405 159 V98"/>
+      <path d="M154 252 V308"/>
+      <path d="M366 252 V308"/>
+    </g>
   </g>
   <g fill="#232323" font-family="system-ui, 'Microsoft YaHei', sans-serif" text-anchor="middle">
     <text x="260" y="51" font-size="21" font-weight="600">RISC-V 核心</text>
