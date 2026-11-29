@@ -60,6 +60,7 @@ bookTitle: 微架构安全
    - [目录记着共享者，它却已经换出了这条行](./microarch-01f-coherence.md#mesi-stale-sharer)
    - [MOESI 怎样处理多个核读取同一条脏行](./microarch-01f-coherence.md#moesi-owned)
    - [两个核心怎样原子地增加同一个计数器](./microarch-01f-coherence.md#coherence-lrsc)
+   - [一条 AMOADD 怎样读出旧值并写入新值](./microarch-01f-coherence.md#coherence-amoadd)
    - [两个地址都一致，为什么还会读到两个旧值](./microarch-01f-coherence.md#coherence-store-buffering)
    - [怎样证明栅栏排除了两个旧值](./microarch-01f-coherence.md#coherence-fence-order)
    - [生产者怎样用就绪标志发布数据](./microarch-01f-coherence.md#coherence-release-acquire)
