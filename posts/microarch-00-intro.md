@@ -164,6 +164,7 @@ bookTitle: 微架构安全
    - [掩码里的路怎样分布在各个组中](./microarch-06c-cat.md#cat-sets)
    - [同一个任务取指和读数据，分别用哪份掩码](./microarch-06c-cat.md#cat-cdp)
    - [任务换组后，旧组的占用为什么还在](./microarch-06c-cat.md#cat-rmid-occupancy)
+   - [删除监测组后，为什么不能立刻重用 RMID](./microarch-06c-cat.md#cat-rmid-limbo)
    - [把两个域的流量读数换成带宽](./microarch-06c-cat.md#cat-mbm)
 4. [同核多线程怎样安排任务](./microarch-06d-core-scheduling.md)
    - [选好新配对以后，旧任务什么时候停下](./microarch-06d-core-scheduling.md#core-ipi-handoff)
