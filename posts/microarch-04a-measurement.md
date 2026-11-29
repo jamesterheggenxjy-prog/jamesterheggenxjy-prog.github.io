@@ -305,6 +305,65 @@ perf stat -e '{cycles:u,instructions:u}' -- ./array_sum shuffle
 
 :::
 
+#### 计数器还有空位，为什么整个事件组仍装不下 {#pmu-counter-slots}
+
+把 PMU 看成一组有编号的计数器。每个可编程槽有自己的计数寄存器和事件选择寄存器。内核将事件编码写入选中的槽，并通过该槽读回计数。某些事件只能接到部分槽位，内核用事件约束掩码记下允许的槽。因此检查整组能否同时计数，还要为每个事件找到一个与其他成员不同的合法槽位。固定功能计数器另有用途，不能拿空闲的固定槽去接任意可编程事件。
+
+看 Linux v6.12 对 Intel Sandy Bridge 的约束表。假设通用槽 0 至 3 都空闲，先只讨论普通计数，忽略其他活动及额外约束。表中的十六进制编码分别包含事件号和单位掩码，右列是另一回事，表示可以使用哪些槽。例如 `0x4` 是第 2 位为 1，表示槽 2。
+
+| 事件 | 事件号和单位掩码 | Linux 槽位掩码 | 可用通用槽 |
+| --- | --- | --- | --- |
+| A，`CYCLE_ACTIVITY.CYCLES_L1D_PENDING` | `0x02a3` | `0x4` | 2 |
+| B，`CYCLE_ACTIVITY.STALLS_L1D_PENDING` | `0x06a3` | `0x4` | 2 |
+| C，`CYCLE_ACTIVITY.STALLS_L2_PENDING` | `0x05a3` | `0xf` | 0、1、2、3 |
+
+A 和 B 各自可以计数，但都只能用槽 2。其余三个槽即使空闲，也没有办法同时安置二者。A 和 C 则能同时运行：令 A 用槽 2，C 用槽 0。若先给 C 分配了槽 2，检查时需要改排刚才的分配，不能据此判定整组一定失败。Linux 的 x86 PMU 在事件初始化时会验证组约束，可直接拒绝没有合法分配的组合。另有一种情况，整组本来能分配，却在实际运行时和其他活动争槽，只在部分窗口获得 PMU。前者应检查型号和成员组合，后者则看已经介绍的 `time_running`。同组测不到的两个量若拆开运行，可以各自得到数据，但只能在控制工作量和阶段的前提下比较两个重复实验。
+
+下面的 C11 模型枚举两个事件可以使用的槽，打印第一组合法分配。`allowed` 是事件的候选位图，`available` 是题设中空闲的通用槽位图。循环只保留两个事件选中不同槽的情况。它演示的是这三个掩码的约束，内核还会检查计数模式、资源共享和实际运行条件。
+
+```c
+#include <stdio.h>
+
+static void place(const char *name, unsigned first_allowed,
+                  unsigned second_allowed, unsigned available)
+{
+    const unsigned first = first_allowed & available;
+    const unsigned second = second_allowed & available;
+
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!(first & (1u << i))) continue;
+        for (unsigned j = 0; j < 4; ++j) {
+            if (i != j && (second & (1u << j))) {
+                printf("%s: slots %u and %u\n", name, i, j);
+                return;
+            }
+        }
+    }
+    printf("%s: no assignment\n", name);
+}
+
+int main(void)
+{
+    place("A+B", 0x4, 0x4, 0xf);
+    place("A+C", 0x4, 0xf, 0xf);
+    place("A+C, slot 2 occupied", 0x4, 0xf, 0xb);
+    return 0;
+}
+```
+
+```text
+A+B: no assignment
+A+C: slots 2 and 0
+A+C, slot 2 occupied: no assignment
+```
+
+::: details 练习｜把被占用的槽从 2 换成 0
+
+令槽 0 暂时被其他事件占用，槽 1、2、3 可用。现在 A+C 还能放下吗？A+B 呢？
+
+A 仍用槽 2，C 可以改用槽 1 或 3。A+B 仍装不下，因为两者都必须用槽 2。只知道空闲槽有三个，无法推出这两组的调度结果。
+:::
+
 ### 只给求和段打开计数器 {#pmu-region}
 
 前面的程序在数据与索引初始化之后才取第一次单调时钟，由最后一次求和结束后的读数计算耗时。Linux 使用 `CLOCK_MONOTONIC`，Windows 使用 `QueryPerformanceCounter`。这种区间计时保留了窗口内的抢占和等待，也包含函数调用与循环控制。用 `perf stat` 启动整个进程时，即便程序自己只报求和段的时间，外部计数仍会覆盖准备数据的阶段。
@@ -529,6 +588,7 @@ gcc -O2 -fno-tree-vectorize -fno-lto -DWINDOW_PMU \
 ## 参考文献
 
 - [Linux v6.12 的采样精度请求与样本标志](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/perf_event.h)
+- [Linux v6.12 的 Sandy Bridge 事件约束](https://github.com/torvalds/linux/blob/v6.12/arch/x86/events/intel/core.c) · [x86 PMU 的槽位分配和事件组验证](https://github.com/torvalds/linux/blob/v6.12/arch/x86/events/core.c)
 - [Intel Skylake Server 核心性能事件表](https://perfmon-events.intel.com/platforms/skylakex/core-events/core/)
 - [Intel 软件开发者手册第 3 卷，性能监控](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 - [Linux 性能事件权限](https://docs.kernel.org/admin-guide/perf-security.html)
