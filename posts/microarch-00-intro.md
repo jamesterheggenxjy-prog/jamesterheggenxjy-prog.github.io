@@ -52,6 +52,7 @@ bookTitle: 微架构安全
 5. [写入缓存后，数据什么时候送到下一级](./microarch-01e-cache-stores.md)
    - [两笔局部写什么时候能省去整行读取](./microarch-01e-cache-stores.md#store-whole-line)
    - [写回被拒绝后，同一行的读取要等到哪一步](./microarch-01e-cache-stores.md#write-back-retry)
+   - [脏行正在等写回，别的核心从哪里取数](./microarch-01e-cache-stores.md#write-back-snoop)
    - [被替换的行怎样重新组成写回地址](./microarch-01e-cache-stores.md#writeback-address)
    - [写缓冲报满时，已经在途的填充怎么办](./microarch-01e-cache-stores.md#write-back-reserve)
 6. [缓存一致性：两个核怎样读到最新值](./microarch-01f-coherence.md)
