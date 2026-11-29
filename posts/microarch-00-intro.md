@@ -172,6 +172,7 @@ bookTitle: 微架构安全
    - [同组任务进入内核时，另一侧在做什么](./microarch-06d-core-scheduling.md#core-kernel-context)
    - [同一个任务迁移后，观察范围怎样变化](./microarch-06d-core-scheduling.md#core-migration)
    - [空出一侧后，吞吐会少一半吗](./microarch-06d-core-scheduling.md#core-throughput)
+   - [从两次读数能看出哪一侧在等吗](./microarch-06d-core-scheduling.md#core-forceidle-proc)
 
 ### 第七章　DRAM 扰动与硬件错误
 
