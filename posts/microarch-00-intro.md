@@ -63,6 +63,7 @@ bookTitle: 微架构安全
    - [怎样证明栅栏排除了两个旧值](./microarch-01f-coherence.md#coherence-fence-order)
    - [生产者怎样用就绪标志发布数据](./microarch-01f-coherence.md#coherence-release-acquire)
    - [网卡收包后，CPU 何时能读到新数据](./microarch-01f-coherence.md#coherence-dma)
+   - [交给网卡前写回，收回来后为什么要失效](./microarch-01f-coherence.md#coherence-dma-zicbom)
 7. [两个线程改不同字段，为什么缓存行还会来回传](./microarch-01g-false-sharing.md)
    - [字段间隔和起始地址怎样一起决定行号](./microarch-01g-false-sharing.md#sharing-alignment)
    - [数组已经对齐，为什么不同元素仍会共用一行](./microarch-01g-false-sharing.md#sharing-array-stride)
