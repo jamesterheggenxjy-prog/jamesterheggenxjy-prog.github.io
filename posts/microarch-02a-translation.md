@@ -638,6 +638,89 @@ h1 asid=7 walk pa=0x600045e8 value=61 0x90008 0x94010
 
 合并大页的一组输出中，两次报错是为了检查清 V 后的中间状态。最后两次遍历的 PTE 地址完全相同，物理结果仍相差 4 KiB。差值来自大页偏移，原来的两条末级 PTE 已无需读取。模型的 TLB 只存成功的翻译，第二次同步仍保留在程序里，对应真实实现可能保存无效 PTE 的情形。
 
+## 两次页表更新先后到达，CPU 怎样补齐失效 {#x86-tlb-generation}
+
+前面的跨核例题只改一项 PTE。实际系统可能有两个线程同时修改同一个地址空间。接收方要判断，自己收到的这次通知能否覆盖此前所有尚未处理的更新。这里用 Linux v6.12 的 x86 路径说明。题设启用了 PCID，先关闭页表隔离，关注当前逻辑 CPU 上这个地址空间的非全局翻译。若启用了页表隔离，还要按[用户和内核两份 PCID 的规则](./microarch-04f-page-table-isolation.md#pti-tlb)处理对应的翻译。
+
+Linux 为每个地址空间维护 `mm->context.tlb_gen`。需要同步的页表更新会推进这一代数。每个逻辑 CPU 还为本地的动态 ASID 槽保存 `ctx_id` 和 `tlb_gen`。前者说明这一槽目前分给了哪个地址空间，后者说明这颗逻辑 CPU 在这个槽上已处理到哪一代。代数保存在软件状态中。硬件仍用当前 PCID 等信息匹配非全局翻译，可以在页表已经更新后继续命中旧项，直到内核执行适当的失效。
+
+设 CPU 2 正在使用进程 A，当前槽的本地代数为 8。它缓存了两个非全局页 U 和 V。U 的旧翻译允许写入，V 的旧翻译指向物理页 `0x22000`。其他 CPU 按下面的顺序更新页表，但发给 CPU 2 的处理顺序可能与递增顺序不同。两次更新在本题都只要求按地址失效一页。
+
+| 页表更新 | 新代数 | 远端通知要求的范围 |
+| --- | ---: | --- |
+| 将 U 从可写改为只读 | 9 | 只失效 U |
+| 将 V 改映到 `0x35000` | 10 | 只失效 V |
+
+`flush_tlb_func()` 收到通知时，会把通知代数与本地代数、地址空间的当前代数比较。如果通知已被处理，直接跳过。如果请求按地址失效，而且通知正好是本地的下一代、同时也是地址空间当前的最新一代，便可只失效通知给定的地址。若本地落后而这些条件不全满足，该路径可清掉当前上下文的非全局翻译，并将本地代数推进到读到的最新代数。范围中的地址只说明**这一代**改了哪些页，无法覆盖跳过的更新。
+
+| CPU 2 收到通知时的状态 | 实际处理 | 处理后 |
+| --- | --- | --- |
+| 通知 9，本地 8，全局 9 | 只失效 U | 本地代数 9，V 的原翻译此时仍可使用 |
+| 通知 10，本地 9，全局 10 | 只失效 V | 本地代数 10，两个旧翻译都已失效 |
+| 通知 10 先到，本地 8，全局 10 | 清掉该上下文的非全局翻译 | 本地代数 10，也覆盖了未单独处理的 U |
+| 第一条处理的是通知 9，但全局已经为 10，本地仍是 8 | 同样清掉该上下文的非全局翻译 | 可直接追到 10，后续通知 10 已无额外工作 |
+
+第三行里，若只失效 V 却把本地推进到 10，就会错误地宣称 U 的旧写权限也处理完了。迟到的通知 9 接着会被当成已经处理，留下错误的可写翻译。第四行的条件用途不同：通知 9 确实是本地的下一代，清除 U 可以安全推进到 9。Linux 在看到全局已到 10 时选择一次扩大范围，省去随后再追一代。这里的整范围处理指本例的当前地址空间上下文，不应从中推出该 CPU 所有 PCID 或全局页都被清除。
+
+以下 C11 教学模型用两位表示 U、V 的旧翻译是否残留，只复算这一段通知判定。每次运行从两份旧翻译都还在开始。调用者为每次读取提供当时的最新代数。代码假定 CPU 2 正在使用 A，通知仍指向这个地址空间，并省略 lazy TLB、切换根页表以及其他 PCID 的路径。
+
+```c
+#include <stdio.h>
+
+enum { U = 1, V = 2 };
+struct Local { unsigned generation, stale; };
+
+static void handle(struct Local *cpu, unsigned request, unsigned latest,
+                   unsigned changed_page)
+{
+    const char *action = "skip";
+    if (request > cpu->generation && latest > cpu->generation) {
+        if (request == cpu->generation + 1 && request == latest) {
+            cpu->stale &= ~changed_page;
+            action = changed_page == U ? "invalidate U" : "invalidate V";
+        } else {
+            cpu->stale = 0;
+            action = "invalidate context";
+        }
+        cpu->generation = latest;
+    }
+    printf("request=%u latest=%u: %s; local=%u old=%u\n",
+           request, latest, action, cpu->generation, cpu->stale);
+}
+
+int main(void)
+{
+    struct Local ordered = {8, U | V};
+    handle(&ordered, 9, 9, U);
+    handle(&ordered, 10, 10, V);
+
+    struct Local reversed = {8, U | V};
+    handle(&reversed, 10, 10, V);
+    handle(&reversed, 9, 10, U);
+
+    struct Local behind = {8, U | V};
+    handle(&behind, 9, 10, U);
+    handle(&behind, 10, 10, V);
+    return 0;
+}
+```
+
+```text
+request=9 latest=9: invalidate U; local=9 old=2
+request=10 latest=10: invalidate V; local=10 old=0
+request=10 latest=10: invalidate context; local=10 old=0
+request=9 latest=10: skip; local=10 old=0
+request=9 latest=10: invalidate context; local=10 old=0
+request=10 latest=10: skip; local=10 old=0
+```
+
+::: details 练习｜CPU 2 已经切到另一个进程
+
+假定 CPU 2 切到进程 B，但还保留 A 的 ASID 槽。通知处理结束后，下次调度 A，发现这个槽的 `ctx_id` 仍属于 A、本地代数却停在 8。能否保留槽里的旧翻译？
+
+不能。Linux 切换地址空间时，可以找到 `ctx_id` 匹配的槽，但本地代数落后于地址空间的当前代数 10。`choose_new_asid()` 因此要求失效，再使用这个槽运行 A。地址空间身份匹配，只说明找到了先前的槽；它仍须通过版本检查。
+:::
+
 ## 同一张页表，为什么两个线程的读写权限可以不同 {#x86-pkru}
 
 前面的 Sv39 例题里，修改页表权限以后要考虑旧 TLB 项。x86-64 也有一类由页表控制的权限，但允许线程在不修改页表的情况下进一步收紧。设一个进程有一页配置数据：更新线程偶尔修改，读取线程使用同一虚拟地址查看。两个线程共享页表和物理页。为使读取线程的普通代码无法误写配置，可以把这页交给一个保护键，并分别为两个线程设置权限。下面只讨论启用 `CR4.PKE` 时，普通用户态指令对用户页的访问。
@@ -1054,6 +1137,7 @@ A 仍读 `0x401235e8`。它的上下文选择另一套页表，`PSCID=7` 也不�
 - 图 1 与图 3 来自 OpenHW CVA6 设计文档，本站补白底和留白并以灰度保存。[图与文档的源码版本](https://github.com/openhwfoundation/cva6/blob/742dc82a0c706e0a3bfb98b709fd3ee06d50d12a/docs/03_cva6_design/MMU.rst) · [对应源码库许可文本](/microarch/cva6-figure-license.txt)
 - [Linux 的页表、TLB 和遍历缓存](https://docs.kernel.org/mm/page_tables.html)
 - [Linux 内核对缓存与 TLB 同步接口的说明](https://docs.kernel.org/core-api/cachetlb.html)
+- [Linux v6.12 的 x86 TLB 代数比较与部分失效](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/tlb.c#L730-L827) · [按上下文和代数选择 ASID 槽](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/tlb.c#L201-L235)
 - [Intel 软件开发手册第 3A 卷，第 5.6.2、5.7 节，保护键、权限和页错误码](https://cdrdv2-public.intel.com/843856/253668-sdm-vol-3a-dec-24.pdf)
 - [Linux 6.12 内核文档，x86-64 内存保护键与故障报告](https://docs.kernel.org/6.12/core-api/protection-keys.html) · [glibc 手册，键的分配、绑定和释放](https://sourceware.org/glibc/manual/2.41/html_node/Memory-Protection.html)
 - [RISC-V International IOMMU 规范 v20250620，设备目录、设备上下文与翻译过程](https://docs.riscv.org/reference/iommu/v20250620/iommu_data_structures.html)。本文图 4 为该页图 7 原图，由 RISC-V International 发布，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可。
