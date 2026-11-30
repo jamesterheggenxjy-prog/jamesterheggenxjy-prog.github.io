@@ -110,6 +110,7 @@ bookTitle: 微架构安全
    - [虚拟机里的加载要查几次页表](./microarch-02a-translation.md#sv39-two-stage)
    - [用 C 逐笔数出两阶段的表项读取](./microarch-02a-translation.md#sv39-two-stage-model)
    - [设备怎样用 IOMMU 翻译 DMA 地址](./microarch-02a-translation.md#iommu-device-translation)
+   - [PCIe 设备也缓存了翻译，谁来清除](./microarch-02a-translation.md#iommu-device-atc)
 
 ### 第四章　指令执行与分支预测
 
