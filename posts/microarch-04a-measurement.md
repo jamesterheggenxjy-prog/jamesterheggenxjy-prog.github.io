@@ -582,6 +582,89 @@ running again: 10015
 按题设估算，A 约有 40,000 次未命中，B 约有 20,000 次。除以各自执行次数后，A 约为 4%，B 约为 20%。同样的采样周期支持比较事件总量，比较未命中率还要除以各自的执行次数。
 :::
 
+### 样本来不及读走，内核怎样报告丢失 {#pmu-ring-loss}
+
+采样中断已经产生、内核已经准备好一条样本，并不保证报告里会看到它。沿用上面的求和循环，假定 Linux 为一个采样事件使用**向前写入且不覆盖旧记录**的 perf 环形缓冲区。内核写记录，用户态的 `perf` 程序读记录。循环执行到较密集的一段时，新记录可能比消费者取走旧记录更快。
+
+映射的起始页是元数据页。`data_offset` 和 `data_size` 给出后方记录区的位置和大小。`data_head` 是内核已经发布的写入位置，`data_tail` 是消费者已经读过的位置。读取的逻辑区间是 `[data_tail, data_head)`。两个位置随使用向前推进。找实际字节时才按缓冲区大小取模，因此一条记录可能前半截在记录区末尾，后半截接在开头。每条记录的 `perf_event_header` 给出类型和长度，消费者按长度走到下一条。
+
+写入和发布有顺序要求。内核先写完记录数据，再发布新的 `data_head`。消费者先取得这个位置，再读取它所覆盖的字节，读完以后才更新 `data_tail`。前一对顺序防止消费者看到新位置却读到旧字节，后一对防止生产者在消费者读完以前复用这段空间。这是[发布数据时的内存顺序](./microarch-01f-coherence.md#coherence-release-acquire)在实际接口中的一例。
+
+#### 腾出一点空间，为什么下一条仍可能写不进来
+
+用一个缩小的 64 字节记录区复算。真实 perf 记录区按页配置；此处把区缩小便于手算。使用 Linux v6.12 的前向空间判断，环内保留一个字节来区分满与空，所以最多可用 63 字节。假定普通样本含 8 字节记录头、8 字节 IP 与 8 字节线程标识，共 24 字节。关闭 `sample_id_all` 时，`PERF_RECORD_LOST` 在本例也占 24 字节，由记录头、事件 ID 字段和丢失数构成。
+
+最初 `head = tail = 56`，缓冲为空。样本 A 写逻辑位置 56 到 79，所以先用记录区末尾的 8 字节，再用开头的 16 字节。样本 B 接着写位置 80 到 103。以下各行给出事件处理后的状态。
+
+| 事件 | `head` | `tail` | 等待报告的丢失数 | 结果 |
+| --- | ---: | ---: | ---: | --- |
+| A、B 依次写入 | 104 | 56 | 0 | 两条占 48 字节，还有 15 字节可用 |
+| 尝试写样本 C | 104 | 56 | 1 | 15 字节放不下 24 字节，保留 A、B |
+| 用户读走 A，再尝试写 D | 104 | 80 | 2 | 39 字节放不下丢失记录和 D 所需的 48 字节 |
+| 用户读走 B，再尝试写 E | 152 | 104 | 0 | 先写丢失记录，报告 2，再写样本 E |
+
+C 没写进去时，内核只增加缓冲区的丢失计数。下一次准备写 D，源码把丢失记录的长度加到 D 的长度上，按两条记录的总量申请空间。所以空出 24 字节后，能单独存一条样本，也可能因本轮要先报告丢失而仍然不足。写 E 的这一轮一次取得 48 字节，先交付丢失数量，再交付 E。丢失记录没有 C、D 本来的 IP，报告无法靠这个数字补回它们在程序中的位置。即使运行过程中发生过丢失，若随后一直没有成功写入，也可能看不到这条延后报告。
+
+下面的 C11 模型只复算空间检查。读走样本时由 `main` 推进尾位置，输出与表格逐行对应。
+
+```c
+#include <stdio.h>
+
+enum { CAPACITY = 64, SAMPLE_SIZE = 24, LOST_SIZE = 24 };
+struct Ring {
+    unsigned head;
+    unsigned tail;
+    unsigned lost;
+};
+
+static void sample(struct Ring *ring, char name)
+{
+    unsigned available = CAPACITY - 1 - (ring->head - ring->tail);
+    unsigned need = SAMPLE_SIZE + (ring->lost ? LOST_SIZE : 0);
+    if (available < need) {
+        ++ring->lost;
+        printf("%c dropped: space=%u need=%u pending=%u\n",
+               name, available, need, ring->lost);
+        return;
+    }
+
+    printf("%c saved: offset=%u reported_lost=%u\n", name,
+           (ring->head + need - SAMPLE_SIZE) % CAPACITY, ring->lost);
+    ring->head += need;
+    ring->lost = 0;
+}
+
+int main(void)
+{
+    struct Ring ring = { .head = 56, .tail = 56, .lost = 0 };
+    sample(&ring, 'A');
+    sample(&ring, 'B');
+    sample(&ring, 'C');
+    ring.tail += SAMPLE_SIZE;
+    sample(&ring, 'D');
+    ring.tail += SAMPLE_SIZE;
+    sample(&ring, 'E');
+    return 0;
+}
+```
+
+```text
+A saved: offset=56 reported_lost=0
+B saved: offset=16 reported_lost=0
+C dropped: space=15 need=24 pending=1
+D dropped: space=39 need=48 pending=2
+E saved: offset=0 reported_lost=2
+```
+
+::: details 练习｜消费者一次读走 A 和 B
+
+改动上一题的读取顺序。C 仍因空间不足被丢弃。D 来之前，消费者已经读走 A 和 B。D 会怎样写入？它记录的丢失数是多少？
+
+此时 `head = tail = 104`，有 63 字节可写。内核可先写一条 `PERF_RECORD_LOST`，报告 C 这一条丢失，再写 D。D 从逻辑位置 128 开始，对应缓冲区偏移 0。写完后 `head` 为 152。
+:::
+
+解释样本比例时，要把丢失和前一节的 skid 分开。skid 影响已保存样本的指令位置。缓冲区容量不足则会让某段时间内产生的记录根本消失。若丢失集中在循环最忙的阶段，即使已有样本的指令位置都精确，按可见样本计算的比例仍可能偏离全程。
+
 ## 读完四组数据，能把差异解释到哪一步 {#pmu-attribution}
 
 沿用同一访问循环，假设实验还能够控制数据缓冲区使用普通页还是大页。若要先算页大小怎样改变遍历次数，可以复习[四个地址的 TLB 容量例题](./microarch-02a-translation.md#sv39-tlb-reach)。每种条件重复多次，给出各条件的中位数，计数器均覆盖完整的测量窗口。以下是**构造数据**。上面的可运行程序只提供访问顺序，页大小和表中数值是这道归因题的额外条件。
@@ -658,6 +741,7 @@ running again: 10015
 ## 参考文献
 
 - [Linux v6.12 的采样精度请求与样本标志](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/perf_event.h)
+- Linux perf 环形缓冲区。[映射、读取和内存顺序](https://docs.kernel.org/userspace-api/perf_ring_buffer.html) · [v6.12 空间检查及丢失记录实现](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/kernel/events/ring_buffer.c)
 - Linux v6.12 的 perf 用户态元数据。[字段与一致读法](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/include/uapi/linux/perf_event.h) · [内核怎样更新基准](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/kernel/events/core.c) · [x86 计数器的初值、槽选择与位宽](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/arch/x86/events/core.c)
 - [Linux v6.12 的 Sandy Bridge 事件约束](https://github.com/torvalds/linux/blob/v6.12/arch/x86/events/intel/core.c) · [x86 PMU 的槽位分配和事件组验证](https://github.com/torvalds/linux/blob/v6.12/arch/x86/events/core.c)
 - [Intel Skylake Server 核心性能事件表](https://perfmon-events.intel.com/platforms/skylakex/core-events/core/)
