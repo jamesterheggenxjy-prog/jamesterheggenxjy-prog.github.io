@@ -1255,7 +1255,7 @@ deny data read: G=12 VS=3 fault GPA=0x1235e8 htval=0x48d7a
 | A | 7 | `0x81000008`、`0x81001010`、`0x81002018` | `0x40123000`，只读 | `0x401235e8` | 写入权限检查失败 |
 | B | 8 | `0x82000008`、`0x82001010`、`0x82002018` | `0x40567000`，可读写 | `0x405675e8` | `0x405675e8` |
 
-A 的叶子低位为 `0x53`，即 `V/R/U/A` 置位；B 的叶子为 `0xd7`，另有 `W/D`。两者都允许题设中没有监管者权限的设备读。A 收到写请求时，IOMMU 虽然读到了目标页号，却在 `W` 检查处停止。对于本例的未翻译请求，规范要求 IOMMU 让 I/O 桥终止有故障的事务；IOMMU 可经故障事件队列（FQ）通知系统软件。
+A 的叶子低位为 `0x53`，即 `V/R/U/A` 置位；B 的叶子为 `0xd7`，另有 `W/D`。两者都允许题设中没有监管者权限的设备读。A 发出写请求时，IOMMU 虽然读到了目标页号，却在 `W` 检查处停止。对于本例的未翻译请求，IOMMU 让 I/O 桥终止有故障的事务，并可经[故障事件队列](#iommu-fault-queue)通知系统软件。
 
 ### 用 C 逐笔核对目录地址与 PTE 地址 {#iommu-device-model}
 
@@ -1337,6 +1337,75 @@ dev=12 write DC=0x80000240 PTE: 0x81000008 0x81001010 0x81002018 -> permission d
 dev=23 read DC=0x80000460 PTE: 0x82000008 0x82001010 0x82002018 -> SPA=0x405675e8
 dev=23 write DC=0x80000460 PTE: 0x82000008 0x82001010 0x82002018 -> SPA=0x405675e8
 ```
+
+### 一条 DMA 写被拒绝，故障记录里能查到什么 {#iommu-fault-queue}
+
+接着看设备 A 对 `0x404035e8` 的写请求。A 的 `device_id` 为 `0x12`，第一阶段叶子允许读，W 位为 0。IOMMU 因而拒绝这笔写事务。以下假定故障队列已启用，设备上下文允许报告这类故障，I/O 桥也向 IOMMU 提供了完整地址。软件随后可以从故障事件队列 **FQ** 取得一条记录。
+
+#### 从队尾更新找到记录，再解释字段
+
+FQ 是主存中的环形队列。寄存器 `fqb` 给出队列基址与槽数。每槽 32 字节，由四个 64 位字组成。IOMMU 写完一个槽再发布新队尾 `fqt`，驱动读完已发布的记录才推进队头 `fqh`。这两个寄存器保存**槽号**，换算地址时要乘 32。
+
+设基址为 `0x83000000`，共有四槽，起初 `fqh = fqt = 3`。IOMMU 在槽 3 写入这笔写请求的故障记录，槽的首地址是 `0x83000060`。写好后队尾绕回 0，软件仍从队头 3 取记录。驱动读完并把队头也推进到 0，队列重新为空。
+
+这条记录的第一个 64 位字为 `0x0000120c0000000f`。按字段截取后，可以把报告对应回上一题的请求。
+
+| 字段 | 在记录中的位置 | 读数及含义 |
+| --- | --- | --- |
+| `CAUSE` | 首字的位 11 至 0 | 15，写入或原子读改写页错误 |
+| `PV` | 首字的位 32 | 0，请求未携带有效进程号 |
+| `TTYP` | 首字的位 39 至 34 | 3，未翻译的写入或原子读改写 |
+| `DID` | 首字的位 63 至 40 | `0x12`，对应 A 的设备上下文 |
+| `iotval` | 记录偏移 16 | `0x404035e8`，本例入站请求的 IOVA |
+
+软件据此知道是哪一类请求、来自哪个设备、在哪一页发生错误。原因码 15 并没有给出具体是哪一个 PTE 位出错。要把这条报告归到 W 位，仍要结合前面对 A 的页表遍历。规范还允许某些平台在 `iotval` 中把页内偏移置零，这时只能依靠记录定位到页，无法确定故障字节。若是客户机页错误，`iotval2` 还有另一套用法，可进一步区分故障发生在目标访问还是第一阶段的隐式访存。
+
+下面的 C11 代码读取题设给出的**静态快照**。本例选小端格式，只提取表中用到的字段，不读取设备寄存器。
+
+```c
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static uint64_t read_le64(const uint8_t *bytes)
+{
+    uint64_t word = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        word |= (uint64_t)bytes[i] << (8u * i);
+    return word;
+}
+
+int main(void)
+{
+    const uint8_t record[32] = {
+        [0] = 0x0f, [4] = 0x0c, [5] = 0x12,
+        [16] = 0xe8, [17] = 0x35, [18] = 0x40, [19] = 0x40
+    };
+    const uint64_t header = read_le64(record);
+    unsigned cause = (unsigned)(header & 0xfffu);
+    unsigned pv = (unsigned)((header >> 32) & 1u);
+    unsigned ttyp = (unsigned)((header >> 34) & 0x3fu);
+    unsigned did = (unsigned)(header >> 40);
+    printf("DID=0x%x CAUSE=%u TTYP=%u PV=%u IOVA=0x%" PRIx64 "\n",
+           did, cause, ttyp, pv, read_le64(record + 16));
+    return 0;
+}
+```
+
+```text
+DID=0x12 CAUSE=15 TTYP=3 PV=0 IOVA=0x404035e8
+```
+
+#### 队列放不下，记录与事务分别怎样处理
+
+四个槽共用一对循环指针，其中一个位置必须留空，以区分满和空。因此最多排三条尚未读取的记录。若新故障出现时尾指针的下一格就是队头，IOMMU 会丢弃这条报告，置 `fqcsr.fqof`。若空间足够、写队列内存时却出现访问故障，会置 `fqcsr.fqmf`。任一错误位保持为 1 时，IOMMU 会丢弃后续故障记录。队列的写入失败和原 DMA 的权限失败发生在两条不同的路径。本例的越权写已经被拒绝，即使记录丢失，也不会由此获准。
+
+::: details 练习｜软件刚读走一条，队列还会漏报吗
+
+设四槽队列已有三条记录，`fqh=0`、`fqt=3`。下一条报告因队列满而丢失。软件随后读走槽 0，将队头推进到 1。若还没清除 `fqof`，再来一条报告会进队列吗？
+
+不会。槽已经有余量，但 `fqof` 仍使故障记录生成停止。软件处理溢出并清除状态后，才有可能收到后续记录。已经丢弃的那条报告不会补回，因此日志中的记录条数也不能直接当作被拒绝的事务总数。
+:::
 
 ### 撤销映射以后，旧请求何时才算结束 {#iommu-invalidation}
 
@@ -1439,6 +1508,7 @@ ATS confirmed, DMA not drained: hold
 - [Linux 6.12 内核文档，x86-64 内存保护键与故障报告](https://docs.kernel.org/6.12/core-api/protection-keys.html) · [glibc 手册，键的分配、绑定和释放](https://sourceware.org/glibc/manual/2.41/html_node/Memory-Protection.html)
 - [RISC-V International IOMMU 规范 v20250620，设备目录、设备上下文与翻译过程](https://docs.riscv.org/reference/iommu/v20250620/iommu_data_structures.html)。本文图 4 为该页图 7 原图，由 RISC-V International 发布，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可。
 - [RISC-V International IOMMU 规范 v20250620，命令队列、翻译失效和完成栅栏](https://docs.riscv.org/reference/iommu/v20250620/iommu_in_memory_queues.html)
+- RISC-V International IOMMU 规范 v20250620 的故障记录。[FQ 与记录格式](https://docs.riscv.org/reference/iommu/v20250620/iommu_in_memory_queues.html#faultevent-queue-fq) · [故障队列状态寄存器](https://docs.riscv.org/reference/iommu/v20250620/iommu_registers.html#fault-queue-csr-fqcsr)
 - [RISC-V International IOMMU 规范 v20250620，设备侧翻译缓存的失效顺序](https://docs.riscv.org/reference/iommu/v20250620/iommu_sw_guidelines.html#device-address-translation-cache-invalidations)
 - SoC 示意沿用 RISC-V International IOMMU 规范的图 5。[原图说明](https://docs.riscv.org/reference/iommu/v20250620/iommu_intro.html#placement-and-data-flow) · [CC BY 4.0 许可](https://creativecommons.org/licenses/by/4.0/)
 - [Linux 6.12 内核文档，动态 DMA 映射与缓冲区生命周期](https://docs.kernel.org/6.12/core-api/dma-api-howto.html)
