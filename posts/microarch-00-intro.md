@@ -128,6 +128,7 @@ bookTitle: 微架构安全
    - [两条加载读同一个字，为什么也要互相检查](./microarch-03d-load-store.md#lsu-load-load-order)
 3. [分支预测器怎样决定下一次取指](./microarch-03a-fetch-prediction.md)
    - [索引相同，标记不同会怎样](./microarch-03a-fetch-prediction.md#predict-btb-conflict)
+   - [一条 JALR 怎样让返回地址栈先弹再压](./microarch-03a-fetch-prediction.md#predict-ras-jalr)
    - [两项预测栈遇到三层调用](./microarch-03a-fetch-prediction.md#predict-ras-capacity)
    - [分支改道时，返回地址栈要恢复什么](./microarch-03a-fetch-prediction.md#predict-ras-repair)
    - [x86 的 RSB 与程序栈各保存什么](./microarch-03a-fetch-prediction.md#predict-rsb)
