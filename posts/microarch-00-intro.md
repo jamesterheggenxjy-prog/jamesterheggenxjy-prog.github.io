@@ -97,6 +97,7 @@ bookTitle: 微架构安全
 
 1. [处理器怎样用页表和 TLB 翻译地址](./microarch-02a-translation.md)
    - [物理地址怎样匹配一条 PMP 规则](./microarch-02a-translation.md#sv39-pmp-tor)
+   - [两个区域都允许读，横跨边界为何仍会失败](./microarch-02a-translation.md#sv39-pmp-priority)
    - [监管者怎样读取用户页](./microarch-02a-translation.md#sv39-sum-mxr)
    - [同一页的 A、D 位怎样变化](./microarch-02a-translation.md#sv39-ad-bits)
    - [换成大页以后，哪些读取还要遍历](./microarch-02a-translation.md#sv39-tlb-reach)
