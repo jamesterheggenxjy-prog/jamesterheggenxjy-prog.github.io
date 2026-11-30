@@ -64,6 +64,7 @@ bookTitle: 微架构安全
    - [两个地址都一致，为什么还会读到两个旧值](./microarch-01f-coherence.md#coherence-store-buffering)
    - [怎样证明栅栏排除了两个旧值](./microarch-01f-coherence.md#coherence-fence-order)
    - [生产者怎样用就绪标志发布数据](./microarch-01f-coherence.md#coherence-release-acquire)
+   - [没收到远端通知的核心，何时补做取指同步](./microarch-01f-coherence.md#coherence-icache-migration)
    - [网卡收包后，CPU 何时能读到新数据](./microarch-01f-coherence.md#coherence-dma)
    - [交给网卡前写回，收回来后为什么要失效](./microarch-01f-coherence.md#coherence-dma-zicbom)
 7. [两个线程改不同字段，为什么缓存行还会来回传](./microarch-01g-false-sharing.md)
