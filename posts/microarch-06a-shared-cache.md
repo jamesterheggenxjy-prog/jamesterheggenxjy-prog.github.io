@@ -131,6 +131,81 @@ Intel 第一代 Xeon Scalable 的事件表提供了 `UNC_CHA_SF_EVICTION`，并�
 过滤器现在只用了一项，B1 可用空项。LLC 中也仍有空路，两个结构都无需选牺牲项。若改成 LLC 已满、过滤器仍有空项，则这次只需处理数据阵列的替换。能否保留被替换块的私有副本，要回到该设计的包含性和探测规则判断。
 :::
 
+#### 请求还在路上，探测过滤器为什么也要记录它 {#llc-snoop-filter-pending}
+
+前一题只列了已经完成的事务。真实互连还要处理刚被接收、数据尚未返回的请求。以 gem5 v24.1.0.3 的经典缓存和 `CoherentXBar` 为例，探测过滤器的每条记录用块地址和安全属性定位，里面有两份端口位图。
+
+| 位图 | 第 `i` 位置位表示什么 | 什么时候改变 |
+| --- | --- | --- |
+| `holder` | 端口 `i` 的上游缓存层次被记录为持有该块 | 本例中，普通取数响应返回或该端口最后一份副本被换出时调整 |
+| `requested` | 从端口 `i` 发来的取数请求尚待响应 | 发送前记下，响应返回后清除。如果发送没有成功，则恢复查找前的状态 |
+
+设块 `0x2000` 在端口 0 上方有一份干净的共享副本，初始 `holder=0b001`、`requested=0b000`。每个位编号对应一个端口。现在端口 1 发来普通共享读。假定相关探测没有找到要提供数据的其他缓存，这笔读需要向下继续发送，并从下级返回普通响应。
+
+| 事件 | `holder` | `requested` | 过滤器知道什么 |
+| --- | --- | --- | --- |
+| 查到记录，准备转发端口 1 的请求 | `001` | `010` | 端口 1 已进入本轮发送流程，还没有数据 |
+| 下级暂时拒收 | `001` | `000` | 互连撤销这次查找对位图的改变 |
+| 重试并被接收 | `001` | `010` | 端口 1 的请求已在途，仍未返回 |
+| 普通响应交给端口 1 | `011` | `000` | 端口 1 从等待响应转为持有 |
+
+这次查找会先保留旧记录，再把请求端口置入 `requested`。如果下级的时间端口拒收，互连用 `finishRequest()` 恢复旧记录。否则，重试时会误以为端口 1 对这条行已经有一笔在途请求。正常响应路径中的 `updateResponse()` 清除请求位，再设置持有位。这里描述的是同一条记录的变化，数据本身由缓存或下级返回。
+
+在端口 1 的请求已被接收、尚未返回的窗口，若另一次一致性探测需要查这条行，过滤器取 `holder | requested` 来选候选端口。若这次查找是端口 2 发起的普通缓存请求，还会从候选集合里排除端口 2 自己。因此候选端口是 0 和 1。端口 1 被列为候选说明它有相关事务，不能据此推断它已能供数。选出候选后，仍要由被探测的缓存按本地状态和协议作出响应。
+
+下面用 C11 复算四行状态，只跟踪一个块和端口 1 的一笔普通读。模型把两次发送是否获准作为已知事件，也不模拟探测响应的数据。
+
+```c
+#include <stdio.h>
+
+struct Entry {
+    unsigned holder;
+    unsigned requested;
+};
+
+static void show(const char *event, struct Entry entry)
+{
+    printf("%s: holder=0x%x requested=0x%x\n",
+           event, entry.holder, entry.requested);
+}
+
+int main(void)
+{
+    const unsigned port1 = 1u << 1, port2 = 1u << 2;
+    struct Entry entry = { .holder = 1u, .requested = 0 };
+    struct Entry before = entry;
+
+    entry.requested |= port1;
+    show("looked up", entry);
+    entry = before;
+    show("rejected", entry);
+
+    entry.requested |= port1;
+    show("accepted", entry);
+    printf("port 2 targets: 0x%x\n", (entry.holder | entry.requested) & ~port2);
+
+    entry.requested &= ~port1;
+    entry.holder |= port1;
+    show("response", entry);
+    return 0;
+}
+```
+
+```text
+looked up: holder=0x1 requested=0x2
+rejected: holder=0x1 requested=0x0
+accepted: holder=0x1 requested=0x2
+port 2 targets: 0x3
+response: holder=0x3 requested=0x0
+```
+
+::: details 练习｜一开始没有任何持有者
+
+把初始状态改成过滤器里没有这条记录。第一次查找是可以分配记录的缓存请求，但下级仍拒收。撤销后应该留下什么？
+
+查找会先建一条空记录，再设端口 1 的请求位。撤销恢复到两份位图全为零，gem5 会顺手移除空记录。此前已有持有者时，只撤销临时请求位，原有持有位仍保留。
+:::
+
 ### LLC 没存这条行，哪个核心能提供最新数据 {#llc-home-agent}
 
 继续看 `A0 = 0x2000`。前面的例题问的是哪份记录会被换出。现在保持 LLC 的空路和过滤器容量不变，改问：核 1 第一次读 A0 时，如果 LLC 中没有这条行，控制器还要查哪里？这需要把请求者、管理一致性的代理、实际保存数据的位置分开。
@@ -371,6 +446,8 @@ only B0 and B1: L2=0 LLC requests=3 LLC hits=0 lower=3
 :::
 
 ## 参考文献
+
+- gem5 v24.1.0.3 的探测过滤器。[位图查找、拒收恢复和响应更新](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/snoop_filter.cc) · [一致性互连在发送后提交或撤销记录](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/coherent_xbar.cc)
 
 - [Marjan Fariborz，gem5 Bootcamp《Cache Systems》第 14 页](https://gem5bootcamp.github.io/gem5-bootcamp-env/assets/slides/using-gem5-04-gem5-caches-tutorial.pdf#page=14) · [CC BY 4.0 许可](https://github.com/gem5bootcamp/gem5-bootcamp-env/blob/51590ae00b0e451c9b6a8854addbb94128ab4cac/LICENSE) · 本文复用已裁出的图并以灰度显示。
 - [Intel 第一代 Xeon Scalable 技术综述，分布式 CHA、缓存层次与数据放置](https://www.intel.com/content/www/us/en/developer/articles/technical/xeon-processor-scalable-family-technical-overview.html)
