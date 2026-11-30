@@ -117,6 +117,7 @@ bookTitle: 微架构安全
 1. [乱序执行怎样按程序顺序退休](./microarch-03-execution.md)
    - [发射队列怎样唤醒等数据的加法](./microarch-03-execution.md#ooo-issue-wakeup)
    - [两个发射端口空着，为什么只发出一条指令](./microarch-03-execution.md#ooo-issue-ports)
+   - [除法已经发射，下一条除法为什么还要等](./microarch-03-execution.md#ooo-divider-backpressure)
    - [ROB 还有空位，为什么新指令仍进不去](./microarch-03-execution.md#ooo-prf-pressure)
    - [用旧目的编号逐项回滚](./microarch-03-execution.md#ooo-map-rollback)
    - [两条分支先后预测错误，物理寄存器怎样回收](./microarch-03-execution.md#ooo-nested-recovery)
