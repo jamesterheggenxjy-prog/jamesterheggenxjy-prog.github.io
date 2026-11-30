@@ -486,6 +486,76 @@ gcc -O2 -fno-tree-vectorize -fno-lto -DWINDOW_PMU \
 
 准备工作、计数器组的创建和最终打印都在计数区间外。计数区间覆盖 24 次求和，也包含启停调用之间少量用户态的控制指令。检查输出时，先核对两种顺序的总和，再看 `running_ns` 与 `enabled_ns`。例如两者是 4 ms 与 10 ms，说明组只覆盖了启用时间的一部分。周期和退休指令是在获得计数槽的同一段时间内一起数的，原始值相除得到的是这段时间的 IPC。若该组只在部分阶段运行，IPC 未必代表完整的 24 轮。把两项各乘同一个比例，IPC 也不会因此变得更有代表性。
 
+### 硬件槽换了，累计读数怎样接起来 {#pmu-userpage}
+
+上面的程序通过 `read()` 取回同一个事件组的结果。Linux 还可以为事件文件描述符映射一页元数据，让满足条件的 x86 自监测程序从用户态读取当前分配的硬件计数器。这里跟踪的是**同一个线程自己的一个退休指令事件**。线程被抢占后再恢复时，事件可能被安排到另一个槽。要理解为什么累计值可以接着增加，先分清 perf 事件和硬件计数寄存器存的是哪两份状态。
+
+| 元数据页字段 | 指向或保存什么 | 怎样参与读取 |
+| --- | --- | --- |
+| `index` | 内核公布的硬件计数选择值加一 | 非零时提供当前选择值，零表示当前没有可按这条路径直接读取的计数器 |
+| `pmc_width` | 硬件计数值的有效位数 | 先按有效位宽解释原始值，再把符号扩展到累加所用的宽度 |
+| `offset` | 内核维护的计数基准 | 槽可读时加上当前硬件值；事件已经卸下时，本题中保存已结算的累计值 |
+| `lock` | 元数据更新的序号 | 用于确认选择值和基准来自同一轮更新 |
+
+下面按 Linux v6.12 的 x86 路径复算。假设内核已经累计了 10000 条退休指令，把事件装到一个 48 位硬件计数器，并把初始计数设为 −16。把负值写进窄计数器后，只保留低 48 位。内核公布的基准为 `10000 - (−16) = 10016`。随后执行 11 条指令，硬件增至 −5。读取的有效位是 `0xfffffffffffb`，把它按 48 位符号扩展后再加到 10016，就得到 10011。如果把这 48 位直接当作普通的正整数相加，结果会多出整整 `2^48`。
+
+| 时刻 | 元数据中的 `offset` | 当前硬件值（按 48 位解释） | 得到的事件累计值 |
+| --- | ---: | ---: | ---: |
+| 第一次装入时 | 10016 | −16 | 10000 |
+| 又退休 11 条指令 | 10016 | −5 | 10011 |
+| 事件卸下，旧槽读数已经结算 | 10011 | 无，`index=0` | 10011 |
+| 换槽后以 −32 开始，又退休 4 条 | 10043 | −28 | 10015 |
+
+元数据页与硬件寄存器可能跨一次调度更新。假如读者先取到了 10016，接着才读到新槽里的 −28，混合结果是 9988，甚至比本题的初始累计值还小。内核接口要求用同一轮的序号验证整次读取，确保取到同一版本的字段；序号显示正在更新或读完时已改变，就重新取样。正在运行的事件还要有 `cap_user_rdpmc`，才可以按这条路径读取当前硬件增量。缺少该能力时，可以继续使用前文的 `read()` 路径。
+
+这一步解决的是如何取得当前累计数。如果事件和其他事件轮流共用硬件槽，累计值仍只包括实际占用计数器时数到的事件。要对整段执行作判断，仍需核对[启用与运行时间](#pmu-multiplex)和工作阶段。
+
+下面的 C11 模型用已经稳定的快照复算表中三次读取。程序只解释固定的 48 位字段，不访问硬件寄存器。事件卸下时，模型仅使用已经结算到软件的累计值。
+
+```c
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static int64_t count_from_snapshot(int64_t offset, bool active, uint64_t raw)
+{
+    if (!active)
+        return offset;
+
+    const uint64_t modulus = UINT64_C(1) << 48;
+    uint64_t bits = raw & (modulus - 1);
+    int64_t signed_count = (int64_t)bits;
+    if (bits & (modulus >> 1))
+        signed_count -= (int64_t)modulus;
+    return offset + signed_count;
+}
+
+int main(void)
+{
+    printf("running: %" PRId64 "\n",
+           count_from_snapshot(10016, true, UINT64_C(0xfffffffffffb)));
+    printf("scheduled out: %" PRId64 "\n",
+           count_from_snapshot(10011, false, 0));
+    printf("running again: %" PRId64 "\n",
+           count_from_snapshot(10043, true, UINT64_C(0xffffffffffe4)));
+    return 0;
+}
+```
+
+```text
+running: 10011
+scheduled out: 10011
+running again: 10015
+```
+
+::: details 练习｜新槽里的计数跨过了零
+
+沿用最后一行的基准 10043。事件从 −32 开始，随后一共退休了 36 条指令。假定读取发生在内核处理回卷、重新装载计数器之前，硬件有效位会读到什么？累计值是多少？
+
+硬件以低 48 位计数，跨过零后读到 `0x000000000004`，符号扩展得到 +4。将它加到 10043 得 10047，也等于重新安排前已累计的 10011 加 36。
+:::
+
 ### 为什么样本会落在加法指令上 {#pmu-sampling-skid}
 
 上面的计数程序在窗口结束后读取累计值。如果想知道循环里哪条指令更常遇到 L1 未命中，就要采样。以固定周期为例，PMU 每累计一定数量的所选事件，就产生一次采样机会。Linux 可以把样本写入环形缓冲区，供用户态读取。样本可包含 `PERF_SAMPLE_IP`，即记录的指令地址。累计值回答窗口里数到了多少次，样本用于估计这些事件在代码里的分布。
@@ -588,6 +658,7 @@ gcc -O2 -fno-tree-vectorize -fno-lto -DWINDOW_PMU \
 ## 参考文献
 
 - [Linux v6.12 的采样精度请求与样本标志](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/perf_event.h)
+- Linux v6.12 的 perf 用户态元数据。[字段与一致读法](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/include/uapi/linux/perf_event.h) · [内核怎样更新基准](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/kernel/events/core.c) · [x86 计数器的初值、槽选择与位宽](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/arch/x86/events/core.c)
 - [Linux v6.12 的 Sandy Bridge 事件约束](https://github.com/torvalds/linux/blob/v6.12/arch/x86/events/intel/core.c) · [x86 PMU 的槽位分配和事件组验证](https://github.com/torvalds/linux/blob/v6.12/arch/x86/events/core.c)
 - [Intel Skylake Server 核心性能事件表](https://perfmon-events.intel.com/platforms/skylakex/core-events/core/)
 - [Intel 软件开发者手册第 3 卷，性能监控](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
