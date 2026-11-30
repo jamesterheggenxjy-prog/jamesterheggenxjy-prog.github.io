@@ -240,6 +240,29 @@ allocated < mshrs - (demand_mshr_reserve + 1)
 允许取包的条件变成 `allocated < 4`。第 210 周期降到 4，仍不能取包。第 230 周期降到 3，P 才能发出。按 90 周期的下级服务时间，第 320 周期返回，需求合并后等 60 周期。原配置等 40 周期，多出的 20 周期来自本地准入，地址预测和下级服务时长都没变。
 :::
 
+### 预取已经离队，下级暂时收不下怎么办 {#prefetch-port-retry}
+
+用同一个 `0x1280` 改一道题。第 210 周期，本级 MSHR 已有空位，缓存从待发队列取出预取包，并为它分配表项。但下行端口的接收方暂时没有空间，`sendTimingReq()` 返回 `false`。这里假定没有上层缓存接手回应，也没有其他请求改变本轮仲裁结果。此时包已经出了预取队列，数据请求却还没发出去。
+
+| 保留在哪个部件 | 保存的内容 | 第一次发送被拒绝后 |
+| --- | --- | --- |
+| 预取器的待发队列 `pfq` | 等缓存取走的预取包 | `0x1280` 已从队首取走 |
+| 缓存的 MSHR | 块地址、原始目标包及同块等待者 | 表项仍已分配，留在可调度队列，未标记为 `inService` |
+| 下行请求端口的发送队列 | 是否在等接收方通知重试 | `waitingOnRetry` 置位 |
+
+`BaseCache::sendMSHRQueuePacket()` 根据 MSHR 的第一个目标构造下行包，并把 MSHR 挂在包的 `senderState` 上，便于回包找到原事务。若发送被拒绝，缓存释放这次临时构造的下行包，保留 MSHR 和其中的原始目标。收到重试通知后，端口清掉 `waitingOnRetry`，重新调用 `sendDeferredPacket()` 选择可服务的事务。如果仍选中这项 MSHR，就根据当时的状态重新构造包。只有这次发送被接收，缓存才把该项标为 `inService`，从可调度队列移走，等响应返回。
+
+设第 240 周期收到重试通知并成功发送。下级仍在接收后花 90 周期，所以第 330 周期才返回。第 260 周期来的普通读在本例可加入同块 MSHR，还需等 70 周期。若只把第 210 周期的第一次发送改为成功，完成时刻会提前到第 300 周期，需求只等 40 周期。30 周期差来自下行端口的接收等待，步长预测和下级服务时间相同。
+
+这一过程也说明了 gem5 的一个计数口径。预取器的 `pfIssued` 在 `Queued::getPacket()` 取出包时已经递增。第 210 周期即能计入这项统计，第 240 周期的端口重试不会再向预取器取一次包。若要量下级真正收了多少请求，应当在下行发送被接收时计数。下一篇的 [BAR-fetchers 重试例题](./microarch-02d-prefetch-rtl.md#rtl-trace) 也会分开核对请求在哪个部件留下，以及哪一拍才算被接收。
+
+::: details 练习｜需求在端口重试前到达
+
+把普通读的到达改为第 225 周期，并假定它可以并入这项仍待发的 MSHR，不改变第 240 周期的发送安排。需求会另占一个 MSHR 吗？它等多少周期？
+
+按题设，它使用已有的表项。第 225 周期的数据还没有开始从下级返回，必须先等到第 240 周期接收，再等 90 周期，合计 105 周期。找到 MSHR 只说明缓存已记录这块的事务，还要看它是否已经发出。
+:::
+
 ### 把待发队列缩到两项
 
 仍用 `0x1280` 和 `0x1300`。此时两项候选都已进待发队列，但尚未被缓存接手。再假设另一条已学到步长的加载产生 `0x1380`，它通过了地址检查和去重，和前两项优先级相同。容量设为两项时，入队过程按本版规则移除最早的 `0x1280`，队列留下 `0x1300` 和 `0x1380`。如果此后需求访问 `0x1280`，不能用这个已经被移除的候选缩短等待。把同一题改为 `0x1280` 已经离开队列并进入 MSHR，待发队列再满也不会使该在途事务消失。两种容量压力作用在请求的不同阶段。
@@ -607,6 +630,7 @@ P 填入时移出 B，组中为 `[A, P]`。读 A 命中并改为 `[P, A]`，读 
 - [gem5 预取队列](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/prefetch/queued.cc)
 - [gem5 v24.1.0.3 跨页时从源虚拟地址构造翻译请求](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/cache/prefetch/queued.cc#L373-L451)
 - [gem5 缓存下行仲裁与取包后的重复检查](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc#L838-L876)
+- gem5 v24.1.0.3 的下行请求路径。[MSHR 组包、发送及是否进入服务](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc) · [端口队列接收重试通知](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/packet_queue.cc)
 - [gem5 MSHR 队列的预取准入条件](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/mshr_queue.hh#L142-L151) · [缓存队列初始化](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc#L75-L85) · [释放 MSHR 后重新安排发送](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc#L561-L576)
 - [观察条件和请求转换](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/prefetch/base.cc#L167-L273)
 - [步长与通知配置](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/prefetch/Prefetcher.py#L73-L220)
