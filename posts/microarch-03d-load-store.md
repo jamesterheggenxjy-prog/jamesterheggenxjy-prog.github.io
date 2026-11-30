@@ -40,6 +40,22 @@ book: microarch-00-intro
 
 `st_dep_mask` 表示哪些较老存储仍需要考虑。某一位为 1 时，队列项可能连地址都没有。真正是否依赖，还要等地址和访问大小参与比较。相应的存储项完成、退出队列后，它对应的掩码位会清除。
 
+### 一个存储槽怎样分两次发出地址和数据 {#lsu-store-halves}
+
+看一条整数存储 `sd x11, 0(x10)`。它需要两个源。物理源 P10 提供基址，P11 提供数据。BOOM v3 把它作为一条指令放入一个发射槽，另给它分配一项 STQ，并在微操作里保留 STQ 索引。两个源同时可读时，可以在一次发射中把地址和数据交给 LSU。若只到了一半，也可以先发出已经就绪的那一部分。
+
+| 发射时可用的源 | 发给 LSU 的内容 | 尚留在发射槽内的工作 |
+| --- | --- | --- |
+| 只有基址 P10 | 地址微操作，计算地址并经过 DTLB | 等 P11，随后只发送数据 |
+| 只有数据 P11 | 数据微操作 `uopSTD`，把数据写进对应 STQ 项 | 等 P10，随后只发送地址 |
+| 两个源都齐了 | 同一次发射携带地址与数据 | 本轮成功发射后，该槽可释放 |
+
+在固定版本的发射槽里，能分两部分发出的存储从 `s_valid_2` 开始。若两个源中只有一个就绪且本轮获准发射，槽转入 `s_valid_1`。剩余的微操作标记已发出部分不再需要的源，下一次只等待另一部分。比如地址已发出，存留的操作改为 `uopSTD`，不再读取用于地址计算的源寄存器。两部分去往同一个 STQ 项，地址路径更新 `addr`，数据路径更新 `data`。
+
+先让 P10 在第 6 周期可用。它给出 `0x1000`，假定通过 DTLB 后仍是这个物理地址。第 8 周期有一笔更年轻的加载，也读这八个字节，而 P11 到第 10 周期才提供数据 9。若第 8 周期 STQ 已记录物理地址，加载能发现冲突，但要等数据就绪才能转发。若换成 P11 先到，STQ 里会先有 9，加载却暂时无法判断数据应该交给谁。它可能先尝试 L1，后续地址到了还要进行[顺序核对](#lsu-replay)。
+
+这个差异也适用于有多笔在先存储的情形。每个 STQ 项各自等待地址和数据。看到某项数据已就绪，只能说明其值可读取。还要等地址可比较，才能判断它是否覆盖本次加载，以及它在所有重叠项中是否最新。下面先看一笔全覆盖的情形，再看较新的存储只覆盖一部分时怎样处理。
+
 ## 一次完整的存储转发 {#lsu-forward}
 
 假设一个 RV64 线程修改自己的计数值。`x10` 和 `x13` 都指向 `0x1000`，该位置八字节对齐、可缓存，翻译和权限检查都能通过。题设令虚拟地址和物理地址数值相同，后面用物理地址判断重叠。L1 初始保存 5，`x11` 保存准备写入的新值 9。
@@ -125,6 +141,8 @@ L 的读掩码为 `0xf0`，S0 的写掩码为 `0xff`，S 的写掩码为 `0x30`�
 字节来源确定后，还要按加载指令解释结果。若 L 是 RV64 的 `lwu`，上述四字节组成的 `0x1122abcd` 零扩展到 64 位，结果为 `0x000000001122abcd`。若改成 `lw`，它对 32 位结果作符号扩展；由于最高位为 0，结果恰好相同。再将 S0 的数据改为 `0x9122334455667788`，S 保持不变，四字节变成 `cd ab 22 91`。这次 `lwu` 得到 `0x000000009122abcd`，`lw` 则得到 `0xffffffff9122abcd`。存储队列的字节覆盖关系没有变化，区别出现在组装四字节之后的扩展规则。
 
 在本篇对照的 BOOM v3 单项转发路径里，选择器先选较新的重叠项 S，再发现它不能覆盖完整加载。L 不能直接从 S0 转发完整的旧值，也不能只拿 S 的两个字节当作完整结果。加载暂时等待，直到较老存储按顺序写入缓存、冲突解除后再重试。不同设计也可以提供更复杂的字节合并路径，具体仍由实现决定。
+
+再把 S0 改为只向 `0x1006` 写半字 `0x1122`，S 仍向 `0x1004` 写 `0xabcd`。此时 S0 的掩码是 `0xc0`，S 的掩码是 `0x30`，合起来正好是 L 所需的 `0xf0`。四字节的正确结果仍是 `0x1122abcd`。但这一版 BOOM 的前递条件要求**选中的一个 STQ 项**覆盖全部字节，所以两项分别就绪也不能直接拼成一次转发。若 S0 先写入 L1，较新的 S 仍在 STQ，L 依旧不能用只含 S0 新值的缓存数据。等 S 也写入并解除冲突后，重试才取得完整四字节。
 
 ::: details 练习｜让新存储覆盖后两个字节
 
@@ -391,7 +409,15 @@ int main(void)
     stores[1].value = 0xabcd;
     show("partial", stores, load(cache, stores, 2, both, high));
 
-    stores[0].value = 7;
+    stores[0].access = (Access){6, 2};
+    stores[0].value = 0x1122;
+    show("two halves", stores, load(cache, stores, 2, both, high));
+    uint64_t updated_cache[] = {cache[0] | (stores[0].value << 48), cache[1]};
+    show("older in cache", stores, load(updated_cache, stores, 2, 1u, high));
+    updated_cache[0] |= stores[1].value << 32;
+    show("both in cache", stores, load(updated_cache, stores, 2, 0, high));
+
+    stores[0] = (Store){7, {0, 8}, 7, true, true};
     stores[1] = (Store){0, {0, 8}, 9, false, true};
     const unsigned only_s = 1u << 0;
     LoadResult from_cache = load(cache, stores, 2, only_s, low);
@@ -419,6 +445,9 @@ late data: STQ[0] wait
 adjacent: cache 0xd
 high half: STQ[7] forward 0x11223344
 partial: STQ[0] wait
+two halves: STQ[0] wait
+older in cache: STQ[0] wait
+both in cache: cache 0x1122abcd
 before address: cache 0x5
 with older store: STQ[7] forward 0x7
 order failure: cache=1 older=1
@@ -427,6 +456,8 @@ dependent add: 6 -> 10
 ~~~
 
 前五行检查地址、字节掩码和程序顺序。`wrap` 先从较新的数组元素开始，选中槽 0。`late data` 选中同一项，但要等待。跑到 `partial` 时，槽 0 的写掩码变成 `0x30`，对四字节读取只覆盖一部分。若两笔存储依次写入缓存，读取位置的四个字节应是 `cd ab 22 11`，即 `0x1122abcd`。
+
+接下来的三行用两个半字覆盖同一个读范围。模型知道本例被更新的缓存字节起初为 0，所以用移位和按位或模拟两次写入。每完成一笔写入，就从这次读的依赖集合中清除对应项。当只剩较新的存储时仍要等待，等两笔都完成才从缓存取得四字节。
 
 后五行先用 `only_s` 模拟原例，再用 `both` 加入更早的 `S0`。S 的地址未知时，两次加载分别取到 5 和 7。S 补齐地址后，两次都需要恢复，因为原来源都早于应当生效的 S。程序在重取指后选择了「S 仍在 STQ」这条路径，所以 `ld` 转发 9，之后的加法得到 10。
 
@@ -442,6 +473,7 @@ dependent add: 6 -> 10
 - [BOOM 加载／存储单元，图 24 和队列工作说明](https://docs.boom-core.org/en/latest/sections/load-store-unit.html)
 - [图 1 原文件，BOOM 项目固定版本](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/docs/figures/lsu.png) · [BSD 3-Clause 许可](/microarch/boom-license.txt)
 - [BOOM v3 LSU 源码，字节掩码、转发与顺序检查](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/lsu/lsu.scala#L938)
+- [BOOM v3 发射槽源码，部分发射后的状态和微操作改写](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/exu/issue-units/issue-slot.scala)
 - [BOOM v3 LSU 的分支撤销、队尾恢复与下一次分配](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/lsu/lsu.scala#L1270-L1312)
 - [BOOM v3 的环形队列转发来源选择](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/lsu/lsu.scala#L1530)
 - [BOOM v3 LSU 对释放通知和重叠加载的检查](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/lsu/lsu.scala#L971-L1036)
