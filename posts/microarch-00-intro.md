@@ -175,6 +175,7 @@ bookTitle: 微架构安全
    - [另一个存储体的写入怎样拖延刷新](./microarch-06b-memory-queue.md#memory-refresh-write)
    - [写队列覆盖了部分读包，还要发几次列读](./microarch-06b-memory-queue.md#memory-write-queue-read)
    - [写队列能满足一部分，入队检查为何仍可能失败](./microarch-06b-memory-queue.md#memory-forward-admission)
+   - [只写几个字节，ECC 控制器为什么先读](./microarch-06b-memory-queue.md#memory-ecc-partial-write)
 3. [划分末级缓存的路能隔离什么](./microarch-06c-cat.md)
    - [掩码里的路怎样分布在各个组中](./microarch-06c-cat.md#cat-sets)
    - [同一个任务取指和读数据，分别用哪份掩码](./microarch-06c-cat.md#cat-cdp)
