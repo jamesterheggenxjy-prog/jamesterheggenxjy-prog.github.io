@@ -137,6 +137,73 @@ CPU 4 进入调度器时，可以直接采用先前的 A1，但要核对三项�
 
 设 CPU 0 选择后，`core_task_seq` 和 `core_pick_seq` 都是 41，而 CPU 4 的 `core_sched_seq` 还是 40。若 A1 仍可运行，CPU 4 可以用这份选择，把自己的编号更新为 41。若 A1 在它采用之前已从运行队列移除，`core_task_seq` 会推进到 42，旧的 `core_pick_seq` 还是 41。CPU 4 将跳过复用路径。按第二段题设的队列重新选，A0 仍决定 cookie，CPU 4 需要空闲。编号只用于判断保存的指针能否重用。下一轮到底选谁，仍从新的运行队列推导。
 
+### 同核一侧被迫空闲，能从别处调来同组任务吗 {#core-balance-cookie}
+
+回到 CPU 0 运行 A0、CPU 4 只剩 B0 的情形。A0 的 cookie 为 α，B0 的为 β。CPU 4 在本地找不到 α，于是选择空闲。若同一调度域中另一颗核心的 CPU 2 有多个 α 任务排队，Linux 还可以尝试迁移其中一个来填补 CPU 4。迁移改变的是任务所在的运行队列。新任务进入 CPU 4 的队列后，仍要经过下一次联合选择。
+
+Linux v6.12 在核心调度启用、本轮核心 cookie 非零且空闲一侧仍有就绪任务时，可以安排 `sched_core_balance()`。回调按所属调度域找来源 CPU。到了 `try_steal_cookie()`，它在锁住两条相关队列后重新读取目标核心的 cookie，并确认目标 CPU 仍在运行空闲任务。若目标状态已经变化，这次尝试就停止。锁保护的是队列操作，判断能否同核运行仍靠当前 cookie。
+
+假定回调在 CPU 2 找到下面这些候选，按给定顺序逐个检查。它们都属于 α，且在来源侧满足查找时的调度条件。目标侧空闲任务记录的 `core_occupation` 为 1，这是上一轮联合选择中实际选出普通任务的逻辑 CPU 数。候选的占用值也是之前选中它时保存的数，不能用来读当前核心的实时利用率。
+
+| CPU 2 上的候选 | 此时的状态 | CPU 4 能否把它移过来 |
+| --- | --- | --- |
+| A1 | 正在 CPU 2 运行 | 跳过当前任务 |
+| A2 | 已经被 CPU 2 缓存为下一次联合选择的结果 | 跳过 `core_pick` |
+| A3 | 允许的 CPU 集合里没有 CPU 4 | 跳过 |
+| A4 | 保存的 `core_occupation` 为 2，大于目标的 1 | 跳过 |
+| A5 | 来源侧可运行，但目标侧相应调度组被节流 | 跳过 |
+| A6 | CPU 4 可用，保存的占用值不大于 1，目标侧未节流 | 从 CPU 2 队列移到 CPU 4 队列 |
+
+找到 A6 时，内核依次从来源队列摘除任务、修改其 CPU 归属、把它放入目标队列，再请求 CPU 4 重新调度。若此时 A0 仍决定核心 cookie，CPU 4 下次可以在本地选到 A6。B0 仍在 CPU 4 等待，迁移为等待中的核心找到了一个相容任务，并没有改动 B0 的标签。
+
+下面用 C11 复算**来源已经选定为 CPU 2**时的筛选。候选数组已按查找顺序列好。目标 cookie 已核对，程序只处理表中剩下的条件。
+
+```c
+#include <stdbool.h>
+#include <stdio.h>
+
+struct Candidate {
+    const char *name;
+    bool current, picked, allowed, throttled;
+    unsigned occupation;
+};
+
+int main(void)
+{
+    const struct Candidate waiting[] = {
+        { "A1", true,  false, true,  false, 1 },
+        { "A2", false, true,  true,  false, 1 },
+        { "A3", false, false, false, false, 1 },
+        { "A4", false, false, true,  false, 2 },
+        { "A5", false, false, true,  true,  1 },
+        { "A6", false, false, true,  false, 1 }
+    };
+    const unsigned target_occupation = 1;
+
+    for (unsigned i = 0; i < sizeof waiting / sizeof waiting[0]; ++i) {
+        const struct Candidate *p = &waiting[i];
+        if (p->current || p->picked || !p->allowed ||
+            p->occupation > target_occupation || p->throttled)
+            continue;
+        printf("migrate %s from CPU 2 to CPU 4\n", p->name);
+        return 0;
+    }
+    puts("no compatible candidate to migrate");
+    return 0;
+}
+```
+
+```text
+migrate A6 from CPU 2 to CPU 4
+```
+
+::: details 练习｜只开放 A3 的 CPU 亲和性
+
+把 CPU 4 加进 A3 的允许集合，其他条件保持原样。本次会迁移谁？如果回调开始时 CPU 4 已经在跑一个普通任务呢？
+
+第一种情况下，A3 会先通过筛选，遍历便结束。第二种情况下，目标不再是空闲任务，内核在扫描来源之前就停止本次尝试。配对结果随运行队列变化，不能用前一轮的空闲状态代替当前检查。
+:::
+
 ### 用 C 复算配对和强制空闲 {#core-model}
 
 每个区间输入两份就绪队列，排名沿用上表。程序先挑出决定全核心 cookie 的任务，再从两侧各取排名最高的相容任务。空队列记自然空闲，非空队列若仍选中空闲则记强制空闲。最后用一组编号检查保存的 A1 能否复用。模型按固定区间记账，并省略 Linux 的调度类、负载均衡和实际切换耗时。
@@ -398,6 +465,7 @@ Linux v6.12 文档把 IRQ、系统调用和 VMEXIT 列为这项调度的保护�
 - [Intel 第 12 代 Core 处理器数据手册，Hyper-Threading 的架构状态与共享资源](https://edc.intel.com/content/www/us/en/design/products/platforms/details/alder-lake-desktop/12th-generation-intel-core-processors-datasheet-volume-1-of-2/intel-hyper-threading-technology/)
 - [Sims Hill Osborne、James H. Anderson，Simultaneous Multithreading and Hard Real Time: Can It Be Safe?，图 2](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECRTS.2020.14) · [CC BY 3.0 许可](https://creativecommons.org/licenses/by/3.0/) · 本文裁出原图和图例。
 - [Linux v6.12 核心调度文档，cookie、任务挑选与强制空闲](https://docs.kernel.org/6.12/admin-guide/hw-vuln/core-scheduling.html)
+- [Linux v6.12 核心调度源码，发起配对迁移及筛选候选](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/kernel/sched/core.c)
 - [Linux v6.12 的核心调度标签继承、查询和分组操作](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/core_sched.c#L102-L222)
 - [Linux v6.12 调度源码，同核逻辑 CPU 的联合选择](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/core.c#L5778-L5834)
 - [Linux v6.12 调度源码，比较各侧的当前任务并请求重新调度](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/core.c#L5836-L5896)
