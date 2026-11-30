@@ -100,6 +100,7 @@ bookTitle: 微架构安全
    - [两个区域都允许读，横跨边界为何仍会失败](./microarch-02a-translation.md#sv39-pmp-priority)
    - [监管者怎样读取用户页](./microarch-02a-translation.md#sv39-sum-mxr)
    - [同一页的 A、D 位怎样变化](./microarch-02a-translation.md#sv39-ad-bits)
+   - [遍历器要置 A 位时，页表项刚好被改了怎么办](./microarch-02a-translation.md#sv39-ad-atomic-update)
    - [换成大页以后，哪些读取还要遍历](./microarch-02a-translation.md#sv39-tlb-reach)
    - [ASID 交给另一套页表时，要清掉哪些翻译](./microarch-02a-translation.md#sv39-asid-reuse)
    - [一页改成只读后，另一个核什么时候不能再写](./microarch-02a-translation.md#x86-mprotect)
