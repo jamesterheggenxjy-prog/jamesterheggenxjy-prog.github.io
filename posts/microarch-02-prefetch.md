@@ -240,6 +240,29 @@ allocated < mshrs - (demand_mshr_reserve + 1)
 允许取包的条件变成 `allocated < 4`。第 210 周期降到 4，仍不能取包。第 230 周期降到 3，P 才能发出。按 90 周期的下级服务时间，第 320 周期返回，需求合并后等 60 周期。原配置等 40 周期，多出的 20 周期来自本地准入，地址预测和下级服务时长都没变。
 :::
 
+### 上一级缓存已经有数据，还需要向下取吗 {#prefetch-snoop-above}
+
+设预取器挂在 L2，生成块地址 `0x1280`。L2 查不到这条行，给预取分配一项 MSHR。此时 L1 可能已经把行内 `0x1284` 的一个字节从 5 改成 9，而下层仍存着 5。最新数据位于哪里，取决于缓存行和写回事务的状态。前面[缓存一致性的写入例题](./microarch-01f-coherence.md)说明了为什么写回式缓存允许这种状态存在。
+
+在 gem5 v24.1.0.3 的经典缓存中，若启用了向上转发探测（`forwardSnoops`），L2 处理以 `HardPFReq` 为首目标的 MSHR 时，会先从朝向核心的端口发出一次快速探测（express snoop）。探测带着块地址和指向该 MSHR 的 `senderState`。接收方可以在探测上标记“上层已有这块”或“有缓存会送回数据”。前一种结果可以让预取取消，后一种结果要求保存事务，等待已经承诺的回包。
+
+| 上层找到什么 | 探测上的结果 | L2 怎样处理这项 MSHR |
+| --- | --- | --- |
+| L1 的缓存阵列仍持有该行，字节为 9 | `isBlockCached()` 为真，且没有缓存承诺回包 | 移除预取目标。若没有剩余目标和其他待处理工作，本例的表项释放 |
+| L1 已经换出这条脏行，含 9 的 `WritebackDirty` 还在写回队列，且没有同块 MSHR 抢先给出结果 | `cacheResponding()` 为真，写回队列提供返回数据 | 把表项标为 `inService`，等上层送来的 `HardPFResp` |
+| 在本次探测范围内找不到相关副本或事务 | 两个标记都为假 | 从朝向内存的端口走普通下行缺失路径 |
+
+第一行中，L1 在标记阵列找到行后报告这块已在上层。即使它是脏行，这条预取的探测也从该分支返回，L2 无需发读请求去取旧的 5，也无需为了这次预取让 L1 送出 9。第二行中，最新数据还留在 L1 写回队列的包里。探测命中写回缓冲后，L1 可以从 `WritebackDirty` 复制数据到探测响应包中，并承诺回包。两次查询都处理同一地址和同一安全属性，用到的数据来源分别是缓存阵列与写回队列。
+
+L2 在 `Cache::sendMSHRQueuePacket()` 里先检查 `cacheResponding()`，再检查 `isBlockCached()`。如果两个标记都出现，已经承诺的回包优先。L2 把这笔请求登记到 `outstandingSnoop`，上层的 `HardPFResp` 到达时从该集合注销，并交给本级的常规响应处理。这样回包才能找到这项未完成的 MSHR。第三行才进入下文的下行端口仲裁，端口若拒绝，等待条件变成接收方的重试通知。
+
+::: details 练习｜返回在路上，普通读先到了
+
+沿用第二行。探测在第 210 周期发出，上层在第 240 周期送回数据。第 230 周期，另一条经过 L2 的普通读要取 `0x1284`。假定它能加入这个仍在服务中的 MSHR，响应到达后即可拿到数据。这条读等多久，读到几，下行端口要发几次读请求？
+
+它加入既有的等待者，等 10 周期，读到 9。响应来源是上层写回队列，L2 的下行端口为这项 MSHR 发出的读请求数为 0。上层原有的写回事务也可能继续执行，计算下行读次数时要按请求类型区分两者。
+:::
+
 ### 预取已经离队，下级暂时收不下怎么办 {#prefetch-port-retry}
 
 用同一个 `0x1280` 改一道题。第 210 周期，本级 MSHR 已有空位，缓存从待发队列取出预取包，并为它分配表项。但下行端口的接收方暂时没有空间，`sendTimingReq()` 返回 `false`。这里假定没有上层缓存接手回应，也没有其他请求改变本轮仲裁结果。此时包已经出了预取队列，数据请求却还没发出去。
@@ -630,6 +653,7 @@ P 填入时移出 B，组中为 `[A, P]`。读 A 命中并改为 `[P, A]`，读 
 - [gem5 预取队列](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/prefetch/queued.cc)
 - [gem5 v24.1.0.3 跨页时从源虚拟地址构造翻译请求](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/cache/prefetch/queued.cc#L373-L451)
 - [gem5 缓存下行仲裁与取包后的重复检查](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc#L838-L876)
+- gem5 v24.1.0.3 向上探测的实现。[预取发起探测并判断结果](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/cache.cc#L1420-L1490) · [上层阵列命中](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/cache.cc#L1150-L1185) · [上层写回缓冲命中](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/cache.cc#L1309-L1374) · [预取发起方接收响应](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/cache.cc#L267-L291)
 - gem5 v24.1.0.3 的下行请求路径。[MSHR 组包、发送及是否进入服务](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc) · [端口队列接收重试通知](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/packet_queue.cc)
 - [gem5 MSHR 队列的预取准入条件](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/mshr_queue.hh#L142-L151) · [缓存队列初始化](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc#L75-L85) · [释放 MSHR 后重新安排发送](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc#L561-L576)
 - [观察条件和请求转换](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/prefetch/base.cc#L167-L273)
