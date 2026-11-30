@@ -324,6 +324,68 @@ domain 1, 128 B: pending=0x0 busy=0 (reusable)
 按整个窗口少算了 400 MiB/s，也就是漏掉域 0 的 80 MiB。域 1 在 50 ms 内记录 40 MiB，按这段运行时间计算是 800 MiB/s。两个速率的分母分别是完整窗口和域内运行时间。
 :::
 
+### 硬件计数器回卷以后，Linux 怎样续算流量 {#cat-mbm-rollover}
+
+上一节的 800 MiB 和 880 MiB 是从 `resctrl` 文件读出的累计字节数。往硬件一侧再走一步，MBM 计数器的位宽有限。当原始值加到上限，再来一个计量单位，就会从零继续计数。Linux 要先把这一圈内的增量算出来，再把它累加到软件保存的总量里。
+
+#### 事件选择、原始值和软件累计值
+
+沿用 A 的 RMID 17。以 Linux v6.12 的 x86 路径为例，在要读的监测域内，内核写 `IA32_QM_EVTSEL` 选定 RMID 和事件，再读 `IA32_QM_CTR` 取得该计数。MBM 的总流量和本地流量是两个事件。内核按域、RMID 和事件分别维护累计状态。同一个 RMID 在两个域或两个事件里的原始值不能混合相减。
+
+| 对象 | 存什么 | 下一步怎样用 |
+| --- | --- | --- |
+| `IA32_QM_EVTSEL` | 本次选择的 RMID 和事件 | 指定接下来读哪项监测数据 |
+| `IA32_QM_CTR` | 原始计数及错误、暂不可用标志 | 内核先检查状态，再处理有效位 |
+| 内核的 `prev_msr` 和 `chunks` | 上次有效原始值、软件累计计量单位 | 算出本轮增量并累加，再换算成字节 |
+
+内核以 24 位为基准，根据平台提供的计数器宽度信息设置实际位宽。设本题的计数器为 24 位，每个计量单位为 64 字节，忽略部分处理器需要的计数修正。上次读到 `0xfffff0`，本次读到 `0x000018`。从 `0xfffff0` 增加 16 到达 0，再增加 24 到达 `0x18`，总增量是 40 个单位，对应 2560 字节。
+
+```text
+原始增量 = (0x000018 - 0xfffff0) mod 2^24 = 40
+字节增量 = 40 × 64 = 2560
+```
+
+`mbm_overflow_count()` 用无符号移位和减法保留差值的低位，等价于按计数宽度取模。随后这 40 个单位记入 `chunks`，`prev_msr` 更新成 `0x18`。假如再下一次读到 `0x20`，本轮只增加 8 个单位，也就是 512 字节。用户读取 `mbm_total_bytes` 或 `mbm_local_bytes` 时，内核交付的是换算后的软件累计值。计算带宽时，直接按同一监测对象的两个文件读数做差即可。
+
+#### 两次读取之间的增量必须小于一整圈
+
+这两个端点也可能对应 `40 + 2^24` 个单位，硬件原始值一样。只有能保证两次有效读数之间的真实增量小于 `2^24`，端点才能唯一确定增量。内核安排周期性采样，缩短用来累计的间隔，用户读取文件的间隔不等于内核两次采样的间隔。若本次读取标记了错误或暂不可用，Linux 会从读取函数返回错误，这次读数不会进入累计。重新测量时要检查事件配置、监测组和读数状态；跨计数清零或监测对象重新分配的窗口应重新取起点。
+
+下面的 C11 例子只复算一项 24 位计数器的低位差值。程序把第一个样本当成起点，软件累计量从 0 开始。
+
+```c
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+int main(void)
+{
+    const uint32_t mask = (UINT32_C(1) << 24) - 1;
+    const uint32_t samples[] = { 0xfffff0, 0x000018, 0x000020 };
+    uint64_t total_units = 0;
+
+    for (unsigned i = 1; i < sizeof samples / sizeof samples[0]; ++i) {
+        uint32_t delta = (samples[i] - samples[i - 1]) & mask;
+        total_units += delta;
+        printf("delta=%" PRIu32 ", bytes=%" PRIu64 ", total=%" PRIu64 "\n",
+               delta, (uint64_t)delta * 64, total_units * 64);
+    }
+    return 0;
+}
+```
+
+```text
+delta=40, bytes=2560, total=2560
+delta=8, bytes=512, total=3072
+```
+
+::: details 练习｜计数器宽度改为 32 位
+
+仍从 `0x00fffff0` 增加 40 个单位，本次原始读数会是多少？假如采样程序还按 24 位计算，能否发现它用错了位宽？
+
+32 位计数器还没回卷，本次读数为 `0x01000018`。错误地只减低 24 位仍会得到 40，所以这一对样本不能暴露位宽错误。若同样的 32 位计数器在两次采样间增加了 `2^24 + 40`，按 24 位计算还会得到 40，少记 `2^24` 个单位。位宽应从硬件能力信息取得。
+:::
+
 ### Linux 怎样根据带宽读数调整节流 {#cat-mba-feedback}
 
 上面用 MBM 看已经发生的流量。**MBA**（Memory Bandwidth Allocation，内存带宽分配）可以改变某个服务等级发送请求的速率。Linux `resctrl` 默认用百分比表达 MBA 的节流配置。支持软件控制器的系统可用挂载选项 `mba_MBps`，此时 `schemata` 中的 `MB` 值表示每秒 MiB 数，内核负责把目标换成硬件接受的节流档位。同一个 CLOSID 既能选择 CAT 的容量掩码，也能选择 MBA 的节流配置，两项配置控制不同资源。
@@ -494,6 +556,7 @@ four blocks, mask=f: second lap 4/4
 - [Linux v6.12 resctrl 文档，启用 CDP 后的 L3 配置格式](https://docs.kernel.org/6.12/arch/x86/resctrl.html#l3-schemata-file-details-cdp-enabled-via-mount-option-to-resctrl)
 - [Linux v6.12 x86 的 CDP 掩码下标计算](https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/cpu/resctrl/ctrlmondata.c#L251-L261) · [启用 CDP 后的等级数量](https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/cpu/resctrl/rdtgroup.c#L2408-L2421)
 - [Linux v6.12 resctrl 文档，MBM 事件与带宽计数配置](https://docs.kernel.org/6.12/arch/x86/resctrl.html#filesystem-interface)
+- [Linux v6.12 的 MBM 原始值读取、回卷差分和周期性采样](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/arch/x86/kernel/cpu/resctrl/monitor.c)
 - [Linux v6.12 resctrl 文档，MBA 软件控制和 `MB` 的 MiB/s 配置](https://docs.kernel.org/6.12/arch/x86/resctrl.html#memory-bandwidth-allocation-specified-in-mibps)
 - [Linux v6.12 的 MBA 软件控制规则](https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/cpu/resctrl/monitor.c#L750-L813)
 - [Linux v6.12 x86 调度时更新 IA32_PQR_ASSOC 的源码](https://github.com/torvalds/linux/blob/v6.12/arch/x86/include/asm/resctrl.h#L95)
