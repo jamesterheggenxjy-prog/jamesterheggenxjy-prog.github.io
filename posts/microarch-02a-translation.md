@@ -1351,6 +1351,73 @@ dev=23 write DC=0x80000460 PTE: 0x82000008 0x82001010 0x82002018 -> SPA=0x405675
 A 仍读 `0x401235e8`。它的上下文选择另一套页表，`PSCID=7` 也不在这次失效的范围里。B 若再发出同一请求，重新遍历会在 `0x82002018` 发现无效叶子，I/O 事务被终止。仅凭 IOVA 相同，无法知道另外一个设备的映射是否受影响。
 :::
 
+#### PCIe 设备也缓存了翻译，谁来清除 {#iommu-device-atc}
+
+把上一题的设备 B 换成支持 PCIe ATS 的端点，仍撤销 IOVA `0x404035e8` 所在页到物理页 `0x40567000` 的映射。ATS（Address Translation Services）允许设备先向 IOMMU 请求翻译，再把结果放进自己的地址翻译缓存 **DevATC**。设备保存翻译和相应访问权限，之后可以用缓存的结果发起 DMA。IOMMU 也可能在自己的 **IOATC** 中保存这份翻译。现在撤销的是同一份页表映射，但两处硬件状态都可能依赖它。
+
+<figure class="lesson-figure">
+<a href="/microarch/riscv-iommu-placement.svg" aria-label="放大 IOMMU 与 PCIe 设备位置图"><img src="/microarch/riscv-iommu-placement.svg" alt="RISC-V SoC 示意图，PCIe 端点内有设备侧 ATC，端点经 Root Port 接入，IOMMU 位于主机侧的 I/O 桥接路径" width="820" height="472" style="background-color: white" loading="lazy" decoding="async"></a>
+<figcaption>RISC-V IOMMU 规范的 SoC 示意。先找到 PCIe 端点和其中的 DevATC，再经 Root Port 找到主机侧 IOMMU。两处翻译缓存不在同一部件里。</figcaption>
+</figure>
+
+硬件可能用 IOATC 应答设备的新翻译请求。因此内核要先完成 IOMMU 内部的失效，再通知端点清除 DevATC，以免端点查回旧翻译。按规范可把这两个阶段各用一个命令队列栅栏分开。下表假定此前发出的 DMA 已按平台和设备协议完成，单独跟踪两处旧翻译。
+
+| 看到的事件 | 能确认的状态 | 能否把旧页交出去 |
+| --- | --- | --- |
+| 第一条 `IOFENCE.C` 成功完成 | 之前的 `IOTINVAL.VMA` 已完成，IOATC 中对应的旧翻译已失效 | 还要等设备侧确认 |
+| 队头已越过 `ATS.INVAL` | 这条设备侧失效命令已取走，设备响应可能还在路上 | 继续等第二条栅栏 |
+| 第二条 `IOFENCE.C` 成功完成 | 这次设备侧失效已获有效完成响应 | 在题设的 DMA 完成条件下，可以交接 |
+| 第二条栅栏仍在队头，`cqcsr.cmd_to=1` | 等设备侧失效完成时发生超时 | 缺少设备侧确认，继续保留旧页 |
+
+`ATS.INVAL` 由 IOMMU 向目标 PCIe 功能发送失效请求。收到设备返回的有效完成响应后，后面的栅栏才能按正常路径完成。超时情形有独立的状态标记，队头停在报告超时的栅栏上，软件不能把它当作成功完成。在取得设备已无法继续使用旧翻译的可靠证据以前，旧页仍不能交给另一个用途。
+
+下面的 C11 模型把三个条件分开。它只用题设中的事件状态决定能否交接，不访问命令队列或设备。前四行假定旧 DMA 已完成，最后一行再单独去掉这个前提。
+
+```c
+#include <stdbool.h>
+#include <stdio.h>
+
+enum AtsResult { PENDING, CONFIRMED, TIMED_OUT };
+
+static bool can_reuse(bool ioatc_invalidated, enum AtsResult devatc,
+                      bool dma_finished)
+{
+    return ioatc_invalidated && devatc == CONFIRMED && dma_finished;
+}
+
+static void show(const char *event, bool ioatc_invalidated,
+                 enum AtsResult devatc, bool dma_finished)
+{
+    printf("%s: %s\n", event,
+           can_reuse(ioatc_invalidated, devatc, dma_finished) ? "reuse" : "hold");
+}
+
+int main(void)
+{
+    show("IOATC pending", false, PENDING, true);
+    show("ATS fetched", true, PENDING, true);
+    show("ATS timed out", true, TIMED_OUT, true);
+    show("ATS confirmed", true, CONFIRMED, true);
+    show("ATS confirmed, DMA not drained", true, CONFIRMED, false);
+    return 0;
+}
+```
+
+```text
+IOATC pending: hold
+ATS fetched: hold
+ATS timed out: hold
+ATS confirmed: reuse
+ATS confirmed, DMA not drained: hold
+```
+
+::: details 练习｜翻译都失效了，还有一笔旧 DMA 在互连里
+
+两条栅栏都成功完成，但平台还没有确认旧 DMA 已经通过互连的相应排序点。能否把旧物理页分配给新的使用者？
+
+不能。完成响应覆盖的是缓存中的翻译。已经发出的事务仍要按平台的 DMA 完成协议处理。`IOFENCE.C` 的 `PR/PW` 只对 IOMMU 已处理的请求提供规定的顺序，尚未到达 IOMMU 的事务需要平台另外确认。
+:::
+
 ## 参考文献
 
 - [RISC-V 特权规范，监管者内存管理栅栏与 ASID 回收](https://docs.riscv.org/reference/isa/priv/supervisor.html)
@@ -1372,6 +1439,8 @@ A 仍读 `0x401235e8`。它的上下文选择另一套页表，`PSCID=7` 也不�
 - [Linux 6.12 内核文档，x86-64 内存保护键与故障报告](https://docs.kernel.org/6.12/core-api/protection-keys.html) · [glibc 手册，键的分配、绑定和释放](https://sourceware.org/glibc/manual/2.41/html_node/Memory-Protection.html)
 - [RISC-V International IOMMU 规范 v20250620，设备目录、设备上下文与翻译过程](https://docs.riscv.org/reference/iommu/v20250620/iommu_data_structures.html)。本文图 4 为该页图 7 原图，由 RISC-V International 发布，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可。
 - [RISC-V International IOMMU 规范 v20250620，命令队列、翻译失效和完成栅栏](https://docs.riscv.org/reference/iommu/v20250620/iommu_in_memory_queues.html)
+- [RISC-V International IOMMU 规范 v20250620，设备侧翻译缓存的失效顺序](https://docs.riscv.org/reference/iommu/v20250620/iommu_sw_guidelines.html#device-address-translation-cache-invalidations)
+- SoC 示意沿用 RISC-V International IOMMU 规范的图 5。[原图说明](https://docs.riscv.org/reference/iommu/v20250620/iommu_intro.html#placement-and-data-flow) · [CC BY 4.0 许可](https://creativecommons.org/licenses/by/4.0/)
 - [Linux 6.12 内核文档，动态 DMA 映射与缓冲区生命周期](https://docs.kernel.org/6.12/core-api/dma-api-howto.html)
 
 <nav class="article-nav" aria-label="系列文章导航">
