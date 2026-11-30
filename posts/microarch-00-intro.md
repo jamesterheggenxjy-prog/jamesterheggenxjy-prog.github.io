@@ -84,6 +84,7 @@ bookTitle: 微架构安全
    - [上一级缓存已经有数据，还需要向下取吗](./microarch-02-prefetch.md#prefetch-snoop-above)
    - [预取已经离队，下级暂时收不下怎么办](./microarch-02-prefetch.md#prefetch-port-retry)
    - [命中反馈怎样限制下一批预取候选](./microarch-02-prefetch.md#prefetch-throttle-budget)
+   - [gem5 的预取统计为什么和需求未命中对不上](./microarch-02-prefetch.md#prefetch-counter-events)
    - [预取到正确的行，为什么未命中数没降](./microarch-02-prefetch.md#prefetch-pollution)
    - [综合题｜一次提前填充会多传多少数据](./microarch-02-prefetch.md#prefetch-dirty-traffic)
 2. [预取器和数据缓存怎样握手](./microarch-02d-prefetch-rtl.md)
