@@ -246,6 +246,70 @@ A、D 分别表示已访问和已写。主例 A 已置位，读操作无需修�
 `0x48cd7 & ~0x80 = 0x48c57`。读取检查 A，题设中 A 已置位，D 为 0 不要求这次读更新 D。后续存储则要按所用 A/D 机制处理 D 位。
 :::
 
+#### 遍历器要置 A 位时，页表项刚好被改了怎么办 {#sv39-ad-atomic-update}
+
+沿用叶子地址 `0x98018`。设这里的 PTE 最初是 `0x48c13`，把虚拟页映到 PPN `0x123`，允许 U 模式读，A 为 0。硬件采用 A/D 位更新机制，页表内存允许相应的物理访问。hart 0 的遍历器读取并检查了该项，准备置 A。此时 hart 1 上的内核把同一个叶子改成 `0x115813`，将它映到 PPN `0x456`，其余字段原样保留。
+
+若遍历器直接把从旧值算得的 `0x48c53` 写回，就会把内核刚写好的 PPN 覆盖掉。若只对内存中的当前值做一次不带比较的置位，又会把先前对旧项得出的权限判断用于新项。RISC-V 规定 A/D 更新必须相对于同一个 PTE 的其他访问保持原子性，并要求对当前叶子完成必要检查。规范的遍历算法用一次原子操作表达这个过程。先将已检查的 PTE 与内存中的**整项 PTE**比较，相等才设置相应位，失败则回到读取该项并重新检查。这里的比较覆盖页号、权限和其他字段。
+
+| 这一步处理什么 | 遍历器保留的值 | 内存中 `0x98018` 的值 | 结果 |
+| --- | --- | --- | --- |
+| 第一次读叶子 | `0x48c13` | `0x48c13` | 检查通过，需要置 A |
+| 另一 hart 修改映射 | `0x48c13` | `0x115813` | 旧值留在遍历器的临时状态中 |
+| 尝试按旧值置 A | 期望 `0x48c13` | `0x115813` | 整项不同，本轮不写 PTE |
+| 重读并检查 | `0x115813` | `0x115813` | 新项也允许读取，重新尝试置 A |
+| 按新值置 A | 期望 `0x115813` | 写成 `0x115853` | PPN 保持 `0x456`，可继续生成 `0x4565e8` |
+
+这里的原子性只把 PTE 的比较和更新连在一起。置 A 成功以后，原来那一笔数据访问仍可能尚未完成。另一个 hart 若要保证旧翻译不再被使用，还必须按后文的[页表更新与远端同步](#sv39-shootdown)处理已经取得的翻译。例题只追踪一次碰到新叶子的遍历。
+
+以下 C11 模型用一项原子变量代表叶子 PTE，依次交付两笔写入事件。它省略上级页表与权限检查，表中的两个叶子都已给定为合法可读。C 的比较交换用来复算规范里的条件更新。
+
+```c
+#include <inttypes.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static bool try_set_accessed(_Atomic(uint64_t) *entry, uint64_t checked)
+{
+    const uint64_t accessed = UINT64_C(1) << 6;
+    uint64_t desired = checked | accessed;
+    return atomic_compare_exchange_strong(entry, &checked, desired);
+}
+
+int main(void)
+{
+    _Atomic(uint64_t) leaf = UINT64_C(0x48c13);
+    uint64_t checked = atomic_load(&leaf);
+
+    atomic_store(&leaf, UINT64_C(0x115813));
+    bool updated = try_set_accessed(&leaf, checked);
+    printf("first update: %s, PTE=0x%" PRIx64 "\n",
+           updated ? "ok" : "retry", atomic_load(&leaf));
+
+    checked = atomic_load(&leaf);
+    updated = try_set_accessed(&leaf, checked);
+    uint64_t final = atomic_load(&leaf);
+    const uint64_t ppn = final >> 10;  /* 本题的高位扩展字段为零 */
+    printf("second update: %s, PTE=0x%" PRIx64 ", PA=0x%" PRIx64 "\n",
+           updated ? "ok" : "retry", final, (ppn << 12) | UINT64_C(0x5e8));
+    return 0;
+}
+```
+
+```text
+first update: retry, PTE=0x115813
+second update: ok, PTE=0x115853, PA=0x4565e8
+```
+
+::: details 练习｜内核只撤掉写权限
+
+让原指令改为存储，旧叶子是 `0x48c17`，W 为 1，A 和 D 都为 0。遍历器检查通过后、更新前，内核把同一物理页的叶子改成 `0x48c13`。这一笔存储在本次重新检查时会怎样？
+
+第一次比较因 W 位不同而失败。重读以后，页号没变，但 W 已清零。权限检查先于 A/D 更新，原指令发生存储页错误，这次遍历不会把 A 或 D 写进新项。只比 PPN 会漏掉这次权限变更。
+:::
+
 ### 先在中间一级遇到叶子 {#sv39-superpage}
 
 把 `0x94010` 里的指针改成叶子，取物理基址 `0x60000000`，低位权限仍用 `0x53`。新 PTE 是 `(0x60000 << 10) | 0x53 = 0x18000053`。遍历还是先读根表的 `0x90008`，但读到 `0x94010` 就停下。原来用来选末级 PTE 的 VPN[0]，现在与低 12 位一起构成 21 位页内偏移，所以结果是 `0x60000000 + 0x35e8 = 0x600035e8`。
@@ -1293,6 +1357,7 @@ A 仍读 `0x401235e8`。它的上下文选择另一套页表，`PSCID=7` 也不�
 
 - [RISC-V International 特权规范 v20250508，第 12.1.11、12.2.1、12.3.2、12.4 节](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf)
 - [RISC-V International 特权规范 v20250508，第 3.7 节，PMP 区间、权限和与分页的同步](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf#page=74)
+- [RISC-V International 特权规范 v20250508，监管者页表遍历算法与 A/D 位原子更新](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf)
 - [RISC-V International 特权规范 v20250508，第 21.5 节，两阶段地址翻译](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf#page=188) · [第 21.2 节，`htval` 中的客户机物理地址](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf#page=175)
 - [RISC-V International 特权规范 v20250508，第 21.3.2 节，`HFENCE.VVMA` 与 `HFENCE.GVMA`](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf#page=183)
 - 图 2 截取自该规范图 68，沿用原图的布局。[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
