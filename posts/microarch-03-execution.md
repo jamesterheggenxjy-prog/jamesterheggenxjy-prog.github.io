@@ -102,6 +102,44 @@ I1 较老，本拍获得端口。I3 的两个源仍然就绪，留在队列继�
 D 首先接受检查，但两个端口都没有可用的除法功能，因此一个端口也不占。I1 随后通过端口 0 发射。到下一拍，只剩 D 仍在申请，若除法功能恢复，D 就可用端口 0 发出。D 在队列中较老，只表示它优先尝试匹配，符合条件的年轻指令仍可以先发射。
 :::
 
+#### 除法已经发射，下一条除法为什么还要等 {#ooo-divider-backpressure}
+
+沿用端口 0 接整数算术和除法的配置。设两条没有数据依赖的除法 D0、D1 的源操作数都已就绪，D0 较老。这个执行单元中的除法器用迭代电路计算结果，同一时间只接收一笔操作。发射队列必须知道它什么时候能接收下一笔。只看除法器自己的忙闲位，会漏掉一条已经发射、还没有走完寄存器读取级的除法。
+
+<figure class="lesson-figure">
+<a href="/microarch/boom-execution-unit.png" aria-label="放大 BOOM 整数执行单元结构图"><img src="/microarch/boom-execution-unit.png" alt="BOOM 整数执行单元：左侧输入分给 ALU 和除法器，除法器向左反馈忙信号，两个结果在右侧共用一个写回出口" width="820" height="539" style="background-color: white" loading="lazy" decoding="async"></a>
+<figcaption>BOOM 文档的执行单元示意。先从左侧 PipeIO 沿请求线找到除法器，再找向左的 busy 反馈和右侧汇合的写回出口。</figcaption>
+</figure>
+
+固定版本的 BOOM v3 用两处状态控制端口的除法功能位。
+
+| 位置 | 检查的信号 | 对下一次除法发射的影响 |
+| --- | --- | --- |
+| 核心连接发射队列的位置 | 上一拍这个端口是否发出 `FU_DIV` | 若发过，下一拍从端口可用集合暂时屏蔽 `FU_DIV`，覆盖寄存器读取到执行的衔接 |
+| 执行单元 | 除法器的 `req.ready`，以及当前送到执行级的请求是否为除法 | 除法器不能接收，或执行级已有一笔除法送来时，执行单元不公布 `FU_DIV` |
+
+BOOM 用 `RegNext` 延迟一拍保存第一行的屏蔽信号。第二行的忙信号在执行单元里形成。两处都只限制除法这一位，同一个端口的 ALU 功能仍可参与仲裁。因此 D1 等待时，两个源的就绪位保持原值，也不妨碍无依赖的加法使用该端口。
+
+接下来再看结果出口。该版本把除法器和同一执行单元里的流水化整数功能单元接到共同的写回出口。除法结果已算好时会拉起 `resp.valid`。若 ALU 等功能单元同拍也有有效结果，除法器的 `resp.ready` 会被压低。除法结果仍留在迭代单元，等写回出口接收。于是“已算出商”和“目的物理寄存器已写回”可能隔着一拍或多拍。对于走常规写回唤醒的除法依赖者，能从何时取到结果要看后者。
+
+| 周期 | D0 在哪里 | D1 为什么能发或不能发 |
+| --- | --- | --- |
+| 10 | 获得端口 0，开始经过寄存器读取级 | 同一端口已分配给 D0 |
+| 11 | 请求送到执行级 | 上拍发射的除法仍覆盖这次选择，除法功能位被屏蔽 |
+| 12–14 | 除法器迭代计算 | 除法器不接收下一条 |
+| 15 | 商已算好，写回出口本拍接收一个 ALU 结果 | 除法结果尚待接收，单元仍占用 |
+| 16 | 写回出口接收 D0 的结果 | 本拍仍在完成 D0 的响应 |
+| 17 | 单元恢复可接收 | 若端口仍空闲，D1 可以发射 |
+
+周期数与 ALU 结果的到达时刻都是题设。例中 D0 在第 10 拍发射、第 16 拍写回。D1 最早到第 17 拍才能发射，两个数字分别描述单笔结果经历的时延和同类指令的发射间隔。对足够多条彼此独立的流水化运算，两者可以相差很大。本例的迭代单元还要等自己的上一笔结果被接收，连续的写回竞争也会推迟下一条除法。D0 的退休时刻另外由 ROB 决定。
+
+::: details 练习｜提前空出写回出口
+
+若第 15 拍没有 ALU 结果，写回出口当拍就接收 D0，除法器下一拍恢复可接收。D1 最早在哪一拍发射？D0 的计算阶段缩短了吗？
+
+D1 最早在第 16 拍发射。D0 仍在第 15 拍算出商，变化发生在结果等待写回的阶段。解释计时结果时，要分别核对运算、写回和退休发生在哪一拍。
+:::
+
 ## 加法先写回，为什么仍要等加载退休 {#ooo-retire}
 
 **发射**决定哪条操作能进入执行单元。**写回**使该操作产生的值可以被内部依赖使用。**退休**（commit）则让指令的架构效果在程序顺序中生效。在 BOOM 这样的显式重命名设计中，结果在退休前后都可以存于同一个物理寄存器，硬件改变的是架构名称的已提交版本，并回收不再需要的旧位置。
@@ -577,6 +615,8 @@ I2 的旧源变为 P20，新目的仍是 P22。I3 等 P22，P22 又等 I0 写回
 - [BOOM 重命名、忙表、空闲表和恢复](https://docs.boom-core.org/en/latest/sections/rename-stage.html)
 - [BOOM v3 固定版本的空闲表，分支分配记录与回收掩码](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/exu/rename/rename-freelist.scala)
 - [BOOM 发射队列与唤醒机制](https://docs.boom-core.org/en/latest/sections/issue-units.html)
+- BOOM v3 固定版本的整数除法路径。[发射后的功能位屏蔽](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/exu/core.scala) · [执行单元的忙信号和写回出口](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/exu/execution-units/execution-unit.scala) · [流水化与迭代单元的接口说明](https://docs.boom-core.org/en/latest/sections/execution-stages.html)
+- [BOOM 整数执行单元原图](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/docs/figures/execution-unit.png) · [BSD 3-Clause 许可](/microarch/boom-license.txt)
 - [BOOM v3 年龄有序队列的槽与端口选择](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/src/main/scala/v3/exu/issue-units/issue-unit-age-ordered.scala#L105-L125)
 - [BOOM 发射槽原图](https://github.com/riscv-boom/riscv-boom/blob/53cf7ac2fff66e1e658fca1d40b783e6c45704ba/docs/figures/issue_slot.png) · [BSD 3-Clause 许可](/microarch/boom-license.txt)
 - [BOOM 的 ROB、提交和异常处理](https://docs.boom-core.org/en/latest/sections/reorder-buffer.html)
