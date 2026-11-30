@@ -179,6 +179,7 @@ bookTitle: 微架构安全
    - [任务换组后，旧组的占用为什么还在](./microarch-06c-cat.md#cat-rmid-occupancy)
    - [删除监测组后，为什么不能立刻重用 RMID](./microarch-06c-cat.md#cat-rmid-limbo)
    - [把两个域的流量读数换成带宽](./microarch-06c-cat.md#cat-mbm)
+   - [硬件计数器回卷以后，Linux 怎样续算流量](./microarch-06c-cat.md#cat-mbm-rollover)
 4. [同核多线程怎样安排任务](./microarch-06d-core-scheduling.md)
    - [选好新配对以后，旧任务什么时候停下](./microarch-06d-core-scheduling.md#core-ipi-handoff)
    - [同组任务进入内核时，另一侧在做什么](./microarch-06d-core-scheduling.md#core-kernel-context)
