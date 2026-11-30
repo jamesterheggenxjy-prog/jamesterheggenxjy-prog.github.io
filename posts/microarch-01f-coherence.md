@@ -758,13 +758,83 @@ int main(void)
 
 规范给出的是取指可见性保证。若实现让数据与指令缓存彼此保持一致，`FENCE.I` 可能只需清理前端中已取到的旧指令。若指令缓存可以保留旧副本，还需要处理那份副本。两种做法都必须使栅栏后的取指满足同一个承诺。跨 hart 发布时，写入者先用数据栅栏使写入与通知建立规定的顺序，再让执行者完成各自的指令同步。只在写入者本地执行 `FENCE.I`，覆盖不了这两步。
 
-Linux v6.12 的 RISC-V `riscv_flush_icache` 接口可以由内核处理线程所在的位置。设不带仅调用线程的标志，内核在 hart 0 处理调用，此时当前地址空间的 CPU 掩码为 `{0, 1}`，远程目标便是 `{1}`。内核先做本地指令同步，再用 SBI 或核间调用让 hart 1 同步。对当前不在该掩码里的 hart 2，内核在该地址空间的 `icache_stale_mask` 留下标记。以后切入这个地址空间时，再在 hart 2 上完成本地同步。因此不用对每个可能迁入的 hart 都立即发送通知。此版本实际按地址空间安排同步，系统调用中的地址范围参数未被用来缩小它。
+Linux v6.12 的 RISC-V `riscv_flush_icache` 接口可以由内核处理线程迁移。对于请求同步整个地址空间内相关线程的调用，内核先同步本 hart，再用 SBI 或核间调用同步选中的远端 hart。没有立即通知的 hart，可以在下一次切入该地址空间时补做本地同步。此版本实际按地址空间安排同步，系统调用中的地址范围参数未被用来缩小它。
 
 ::: details 练习｜只有发布标志，执行端还没同步取指
 
 假设 hart 0 写完新指令后发布一个就绪标志，hart 1 用前文的 acquire 读取确认写入已对自己可见。现在 hart 1 能否仅凭该标志推断执行结果为 9？
 
 这一步保证的是数据层面的发布顺序。hart 1 仍要在看到新写入之后，完成一次本地指令同步，再进入这段代码。修改的是指令字时，要检查取指的同步。若还修改了页表中的执行权限或映射，则另外检查[地址翻译同步](./microarch-02a-translation.md#sv39-fence)。
+:::
+
+#### 没收到远端通知的核心，何时补做取指同步 {#coherence-icache-migration}
+
+沿用 `0x2000` 的指令从 5 改成 9 的例子。用三个 hart 追踪 Linux v6.12 的核间调用路径。系统调用在 hart 0 上执行，目标是地址空间 A，远程同步采用 IPI（核间中断）。为了看清各个步骤，令 hart 1 一直运行 A，直到系统调用返回。hart 2 此时运行 B，且未被列入 A 的 CPU 掩码。也假定本例没有由别的上下文切换规则提前完成取指同步。
+
+内核为 A 维护两份相关状态。`mm_cpumask(A)` 用来找需要立即发送通知的目标。它与地址空间切换和 TLB 管理有关，启用 ASID 时也可能保留曾运行 A 的 hart。因此这里直接给定它在发出通知时为 `{0, 1}`。`A->context.icache_stale_mask` 是另一份位图，切入 A 时用它判断是否要补做指令同步。它记录的是软件还会在哪里安排同步，可保守地保留标记。
+
+| 事件 | A 的 `icache_stale_mask` | 实际完成同步的 hart |
+| --- | --- | --- |
+| `flush_icache_mm()` 开始 | `{0, 1, 2}` | 无，先为所有 hart 设置标记 |
+| 调用者执行本地 `FENCE.I` | `{1, 2}` | hart 0 |
+| 远程调用完成 | `{1, 2}` | hart 1 的 IPI 回调已执行本地 `FENCE.I` |
+| hart 2 由 B 切入 A | `{1}` | hart 2 在切换路径检查并清位，再做本地同步 |
+| hart 1 日后切出 A 再切回 | 空 | 还会因保留的标记补做一次同步 |
+
+第三行中，v6.12 的 IPI 回调直接执行本地指令同步，未修改 A 的位图。系统调用成功返回后，hart 1 已经可以按新内容取指。保留标记意味着它将来切回 A 时可能再同步一次。hart 2 则从未获得该次远端通知。`switch_mm()` 先登记它已切入 A，再调用 `flush_icache_deferred()`。后者测试并清除对应位，执行保障数据可见顺序的内存屏障，再做本地取指同步。这样，即使 hart 2 以前取过旧指令，下一次进入 A 时也不能继续依赖旧内容。
+
+下面的 C11 教学模型只模拟一次更新，用指令中的常数代表不同版本，假定数据写入已通过内核要求的顺序传给同步端。它省略实际取指、上下文寄存器和并发，通过输出对照立即通知和延迟同步的区别。
+
+```c
+#include <stdio.h>
+
+struct AddressSpace {
+    unsigned stale;
+    unsigned instruction_memory;
+    unsigned fetch[3];
+};
+
+static void synchronize(struct AddressSpace *mm, unsigned hart)
+{
+    mm->fetch[hart] = mm->instruction_memory;
+}
+
+static void enter_address_space(struct AddressSpace *mm, unsigned hart)
+{
+    unsigned bit = 1u << hart;
+    if (mm->stale & bit) {
+        mm->stale &= ~bit;
+        synchronize(mm, hart);
+    }
+}
+
+int main(void)
+{
+    struct AddressSpace a = { 0x7, 9, { 5, 5, 5 } };
+    a.stale &= ~1u;
+    synchronize(&a, 0);
+    synchronize(&a, 1); /* 同步 IPI 回调不清 A 的位图 */
+    printf("after IPI: hart 1=%u, stale=0x%x\n", a.fetch[1], a.stale);
+
+    enter_address_space(&a, 2);
+    printf("hart 2 entered: hart 2=%u, stale=0x%x\n", a.fetch[2], a.stale);
+    enter_address_space(&a, 1);
+    printf("hart 1 reentered: hart 1=%u, stale=0x%x\n", a.fetch[1], a.stale);
+    return 0;
+}
+```
+
+```text
+after IPI: hart 1=9, stale=0x6
+hart 2 entered: hart 2=9, stale=0x2
+hart 1 reentered: hart 1=9, stale=0x0
+```
+
+::: details 练习｜发布时只有调用者在运行 A
+
+把 A 的 CPU 掩码改成 `{0}`，让 hart 1 和 hart 2 都还在运行 B。其他条件不变，hart 2 日后迁入 A。需要发送 IPI 吗？hart 2 最终怎样取到 9？
+
+这次没有远端 IPI 的目标。调用者做本地同步后，通过内存屏障把先前的写入和切入方的延迟同步建立顺序。hart 2 切入 A 时发现自己的待处理位，完成屏障和本地取指同步，随后取到新指令。它的位被清掉，而 hart 1 仍保留自己的标记。
 :::
 
 ## 网卡收包后，CPU 何时能读到新数据 {#coherence-dma}
