@@ -144,6 +144,7 @@ bookTitle: 微架构安全
    - [计数器还有空位，为什么整个事件组仍装不下](./microarch-04a-measurement.md#pmu-counter-slots)
    - [硬件槽换了，累计读数怎样接起来](./microarch-04a-measurement.md#pmu-userpage)
    - [为什么样本会落在加法指令上](./microarch-04a-measurement.md#pmu-sampling-skid)
+   - [样本来不及读走，内核怎样报告丢失](./microarch-04a-measurement.md#pmu-ring-loss)
    - [同样四次未命中，为什么有时只等一轮](./microarch-04a-measurement.md#pmu-miss-overlap)
 2. [一次缓存计时能说明什么](./microarch-04b-observation.md)
    - [访问很少发生时，快读数还有多大把握](./microarch-04b-observation.md#evidence-base-rate)
