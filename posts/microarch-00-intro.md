@@ -123,6 +123,7 @@ bookTitle: 微架构安全
    - [两条分支先后预测错误，物理寄存器怎样回收](./microarch-03-execution.md#ooo-nested-recovery)
    - [两条加载都出错时，先报告哪一条](./microarch-03-execution.md#ooo-oldest-exception)
 2. [加载怎样从存储队列拿到数据](./microarch-03d-load-store.md)
+   - [一个存储槽怎样分两次发出地址和数据](./microarch-03d-load-store.md#lsu-store-halves)
    - [分支改道后，队列里哪一笔写入要撤销](./microarch-03d-load-store.md#lsu-branch-squash)
    - [较新的存储只覆盖加载的一部分](./microarch-03d-load-store.md#lsu-partial)
    - [存储已经退休，缓存拒绝后怎样重发](./microarch-03d-load-store.md#lsu-store-nack)
