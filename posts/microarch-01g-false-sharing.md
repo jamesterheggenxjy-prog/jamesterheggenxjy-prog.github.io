@@ -548,6 +548,6 @@ Linux 内核文档的报告示例中，基址为 `0xff1100088366d880` 的一行�
 
 [<span class="article-nav-text"><small>上一篇</small><strong>缓存一致性：两个核怎样读到最新值</strong></span>](./microarch-01f-coherence.md){.article-nav-card .article-nav-prev rel=prev}
 
-[<span class="article-nav-text"><small>下一篇</small><strong>硬件预取器怎样工作</strong></span>](./microarch-02-prefetch.md){.article-nav-card .article-nav-next rel=next}
+[<span class="article-nav-text"><small>下一篇</small><strong>内存顺序与取指同步</strong></span>](./microarch-01h-memory-order.md){.article-nav-card .article-nav-next rel=next}
 
 </nav>

@@ -8,7 +8,7 @@ book: microarch-00-intro
 
 网卡要把收到的数据写入内核交给它的缓冲区。请求由设备发出，所以它携带设备身份和 DMA 地址。IOMMU 要根据这些输入找到设备使用的页表，确认该设备能写目标页，再把写请求送往内存。下面沿同一份映射追踪它的建立、失败和撤销。
 
-先修是[页表怎样查到物理页](./microarch-02a-translation.md#sv39-walk)和[网卡收包后 CPU 怎样看到新数据](./microarch-01f-coherence.md#coherence-dma)。前者解释怎样读表，后者说明数据副本的交接。这里追踪的是设备请求对应哪一个物理页。
+先修是[页表怎样查到物理页](./microarch-02a-translation.md#sv39-walk)和[网卡收包后 CPU 怎样看到新数据](./microarch-01i-dma.md#coherence-dma)。前者解释怎样读表，后者说明数据副本的交接。这里追踪的是设备请求对应哪一个物理页。
 
 ## 设备怎样用 IOMMU 翻译 DMA 地址 {#iommu-device-translation}
 

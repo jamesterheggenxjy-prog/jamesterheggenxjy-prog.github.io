@@ -703,7 +703,7 @@ P 填入时移出 B，组中为 `[A, P]`。读 A 命中并改为 `[P, A]`，读 
 
 <nav class="article-nav" aria-label="系列文章导航">
 
-[<span class="article-nav-text"><small>上一篇</small><strong>两个线程改不同字段，为什么缓存行还会来回传</strong></span>](./microarch-01g-false-sharing.md){.article-nav-card .article-nav-prev rel=prev}
+[<span class="article-nav-text"><small>上一篇</small><strong>CPU 和设备怎样交接 DMA 缓冲区</strong></span>](./microarch-01i-dma.md){.article-nav-card .article-nav-prev rel=prev}
 
 [<span class="article-nav-text"><small>下一篇</small><strong>预取器和数据缓存怎样握手</strong></span>](./microarch-02d-prefetch-rtl.md){.article-nav-card .article-nav-next rel=next}
 

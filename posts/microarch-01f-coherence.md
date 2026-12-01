@@ -10,7 +10,7 @@ book: microarch-00-intro
 
 以下追踪一条 64 字节的物理行 A，起点为 `0x1000`，被修改的字在行内偏移 `0x20`。两核各有私有 L1，片上共享 L2 保存目录信息。先用便于手算的 MESI 模型讲完主例，再对照 gem5 v24.1.0.3 的 Ruby `MESI_Two_Level`。文中的交接顺序属于例题题设。
 
-首次阅读可以先把访存地址当作已经翻译好的物理地址。主例依次解决谁能写、谁持有最新数据、请求同时到达时怎样交接。读到原子指令与跨地址排序时，问题换成多笔访存在什么条件下对程序可见。最后的设备例题再加入缓存之外的参与者，沿用前面判断最新副本位置的方法。需要从程序地址推到物理行时，再查[地址翻译](./microarch-02a-translation.md#sv39-walk)。
+首次阅读可以把访存地址当作已经翻译好的物理地址。主例处理谁能写、谁持有最新数据，以及请求同时到达时怎样交接。原子更新仍以同一份数据为对象，放在主例之后。需要从程序地址推到物理行时，再查[地址翻译](./microarch-02a-translation.md#sv39-walk)。
 
 [[toc]]
 
@@ -24,7 +24,7 @@ book: microarch-00-intro
 
 本课采用写失效协议，可以用两条规则检查每一次交接。第一，写权限只能交给一个核，其他核持有的可读副本须先失效。第二，交接必须保存上一轮写入结束时的数据。只有第一条仍会出错。假如核 0 写完 9 并交还写权，目录却从保存着 5 的 L2 直接给核 1 回包，系统虽一直只有一个写者，核 1 仍会得到错误的值。此时应从目录记录的核 0 取得最新数据。下一级可以暂时保留旧值，因为它的状态会阻止控制器直接用这份旧数据应答。
 
-对同一地址，缓存一致性协议还要为写入建立所有核心都能接受的先后顺序。它不负责规定不同地址之间所有加载、存储应以什么顺序对软件可见；跨地址的顺序属于处理器内存模型和程序同步的范围。本文末尾会用一个发布数据的例子区分这两件事。
+对同一地址，缓存一致性协议还要为写入建立所有核心都能接受的先后顺序。它不负责规定不同地址之间所有加载、存储应以什么顺序对软件可见；跨地址的顺序属于处理器内存模型和程序同步的范围。后续的[内存顺序一节](./microarch-01h-memory-order.md)会用一个发布数据的例子区分这两件事。
 
 ## 谁来找到其他副本：广播与目录 {#coherence-organizations}
 
@@ -458,7 +458,7 @@ retry:
 
 第 4 步的失败由写入事件触发。即使 hart 1 写回的数值碰巧等于写入前的值，仍不能把保留看成一次数值相等测试。第 5 步必须重算，直接用旧寄存器里的 11 再写一次仍会漏掉一次更新。表中的最后一次 SC 取教学例里允许的成功结果。实现允许某些尝试失败，重试代码必须处理非零状态。Zalrsc 对满足约束的重试循环和支持相应保证的内存区域规定了进展条件，竞争中没有每个 hart 固定的重试次数上限。
 
-这段循环只更新计数器本身，未设置 `.aq` 和 `.rl`。如果程序还借计数器发布另一处内存中的数据，需要另行建立读写双方的内存顺序。后文的[就绪标志例题](#coherence-release-acquire)会推导这种跨地址的关系。
+这段循环只更新计数器本身，未设置 `.aq` 和 `.rl`。如果程序还借计数器发布另一处内存中的数据，需要另行建立读写双方的内存顺序。后续的[就绪标志例题](./microarch-01h-memory-order.md#coherence-release-acquire)会推导这种跨地址的关系。
 
 ### 用 C 对照每一步
 
@@ -572,432 +572,12 @@ int main(void)
 IDs: 10, 11; next: 12
 ```
 
-这里的 `memory_order_relaxed` 仍保证对 `next` 的更新是原子的。编号可以交给各线程作为独立索引。若其他线程希望把计数器的变化当成“对应结果已经写好”的通知，还要建立对结果数据的可见顺序。后文[发布数据的例题](#coherence-release-acquire)就用一个具体的标志推导这个条件。
+这里的 `memory_order_relaxed` 仍保证对 `next` 的更新是原子的。编号可以交给各线程作为独立索引。若其他线程希望把计数器的变化当成“对应结果已经写好”的通知，还要建立对结果数据的可见顺序。后续的[发布数据例题](./microarch-01h-memory-order.md#coherence-release-acquire)就用一个具体的标志推导这个条件。
 
 ::: details 练习｜两个 hart 分别增加 2 和 3
 初值仍为 10，hart 0 加 2，hart 1 加 3。最终值是多少？两边各可能取得哪个旧值？
 
 最终值是 15。若 hart 0 先完成，hart 0 取到 10，hart 1 取到 12。若 hart 1 先完成，hart 1 取到 10，hart 0 取到 13。要从某一侧的旧值推出另一侧的结果，先确定谁更新了第一次，再按该侧的增量计算。
-:::
-
-## 发布数据时还需要什么顺序 {#coherence-vs-consistency}
-
-缓存一致性主要回答“同一份数据的多个缓存副本怎样保持可解释”，并为同一地址上的写入确定一致的顺序。内存顺序则回答“程序对不同地址的读写，其他核心可以按什么顺序观察”。一个核心先写数据，再写就绪标志；另一个核心读到标志，并不只靠两条缓存行各自正确，就能推出它也一定读到新数据。还需要符合语言和 ISA 规定的同步关系。
-
-### 两个地址都一致，为什么还会读到两个旧值 {#coherence-store-buffering}
-
-先用一个存储缓冲（store buffer）例子把两种规则分开。令 `x`、`y` 初始都为 0，分别放在不同缓存行，两个 hart 执行以下代码。`sw` 和 `lw` 都访问自然对齐的 32 位普通内存。
-
-```asm
-# 约定 s0 = &x，s1 = &y；x、y 初值均为 0。
-# Hart 0                         # Hart 1
-li   t0, 1                       li   t0, 1
-sw   t0, 0(s0)                   sw   t0, 0(s1)
-lw   t1, 0(s1)                   lw   t1, 0(s0)
-# 观察 t1：Hart 0 得到 r0，Hart 1 得到 r1。
-```
-
-一种可能的结果是 `r0 = 0`、`r1 = 0`。要沿每个 hart 自己的请求状态理解它：Hart 0 的存储先执行，地址、数据和有效状态进入本地的存储队列，但还没有对 Hart 1 可见；随后对 `y` 的加载与这笔 `x` 存储地址不同，不能从它转发，于是可以先从缓存层次读到旧值 0。Hart 1 同理，暂存对 `y` 的写入，同时从 `x` 读到 0。等两笔存储之后都取得一致性写权并传播，`x`、`y` 最终各自变成 1。
-
-这个结果没有让同一个地址出现相互矛盾的版本。对 `x` 而言，Hart 1 在新存储对它可见以前读到 0，之后新值 1 才传播；`y` 也一样。每个地址都可以有一致的写入次序。问题出在程序把 `x` 和 `y` 两个地址上的事件合起来解释：源码先写再读，两个 hart 却都在对方写入可见以前完成了读取。RVWMO 允许这种 store-buffering 结果，因为普通写后接不同地址的普通读，并不自动形成跨地址的全局先后关系。
-
-对照同地址的情况。若 Hart 0 改成先写 `x`、紧接着读 `x`，本 hart 的加载可以从仍在存储队列里的较新写入转发 1，不必等它先写入缓存；其他 hart 此时仍可能读到旧值。存储队列因此同时服务两种需求：尽早把已提交的写向一致性系统发送，以及让本 hart 后续的重叠加载取得正确的最新字节。转发说明本地加载拿到哪个值，并不表示这笔写已经对其他 hart 全局可见。BOOM 的队列字段和字节掩码见[加载怎样从存储队列拿到数据](./microarch-03d-load-store.md#lsu-entries)。
-
-### 加了栅栏以后，怎样证明某个结果不能出现 {#coherence-fence-order}
-
-把四条访存指令分别记作 `Wx`（Hart 0 写 `x`）、`Ry`（Hart 0 读 `y`）、`Wy`（Hart 1 写 `y`）、`Rx`（Hart 1 读 `x`）。推导时用 `A < B` 表示 A 在 RVWMO 的**全局内存顺序**中排在 B 前面。这个顺序用于检验观察到的结果。和流水线时钟相比，它回答的是另一件事：能否找到一个访存次序，同时满足指令的顺序约束和各条加载读到的值。
-
-初始写入都已完成，本题每个地址只有另一 hart 写入一次 1。因此，`Ry` 读到 0 要求 `Ry < Wy`，否则此前最近一次写 `y` 的就是 `Wy`，返回值应为 1。同理，`Rx` 读到 0 要求 `Rx < Wx`。两条读都只读对方写的地址，本地存储转发在这里没有候选。
-
-两个 hart 都在 `sw` 与 `lw` 之间加入 `fence rw, rw` 后，各自的存储必须排在自己的加载前。第一个 `rw` 选择栅栏前的普通内存读写，第二个 `rw` 选择栅栏后的普通内存读写。在本例里，所需的关系只有写在读之前，因此两处换成 `fence w, r` 也能排除同一结果。
-
-| 约束来自哪里 | 全局顺序必须满足 |
-| --- | --- |
-| Hart 0 的栅栏 | `Wx < Ry` |
-| `Ry` 读到初值 0 | `Ry < Wy` |
-| Hart 1 的栅栏 | `Wy < Rx` |
-| `Rx` 读到初值 0 | `Rx < Wx` |
-
-合起来得到 `Wx < Ry < Wy < Rx < Wx`。任何一条访存都不能排在自身前面，所以两个读数不可能同时为 0。这项保证也不要求脏行写回 DRAM。在缓存一致性系统里，新值可以由持有该行的缓存按协议提供。
-
-::: details 练习｜只给 Hart 0 加栅栏
-
-保留 `Wx < Ry`，去掉 `Wy < Rx`。试着给四个操作排个顺序，让两次读仍返回 0。
-
-一种可行顺序是 `Rx < Wx < Ry < Wy`。Hart 1 读 `x` 时，`Wx` 还未排到。Hart 0 读 `y` 时，`Wy` 也还未排到。两次都可读到初值，而 Hart 0 的顺序约束仍成立。
-
-:::
-
-### 用 C 枚举可能的全局顺序 {#coherence-fence-model}
-
-下面的程序逐一检查四个操作的 24 种排列。初值都是 0，每个写操作将对应变量置为 1。读操作记录执行到该位置时的值。分别改变两侧是否有栅栏，比较能得到的读数。程序实现的是上面四条指令的顺序推导，运行结果与宿主机器是否采用 RVWMO 无关。
-
-~~~c
-#include <stdbool.h>
-#include <stdio.h>
-
-enum operation { WX, RY, WY, RX, OP_COUNT };
-
-static void enumerate(unsigned used, int x, int y, int r0, int r1,
-                      bool fence0, bool fence1, unsigned counts[2][2])
-{
-    if (used == (1u << OP_COUNT) - 1u) {
-        ++counts[r0][r1];
-        return;
-    }
-
-    for (int op = 0; op < OP_COUNT; ++op) {
-        unsigned bit = 1u << op;
-        if (used & bit)
-            continue;
-        if (op == RY && fence0 && !(used & (1u << WX)))
-            continue;
-        if (op == RX && fence1 && !(used & (1u << WY)))
-            continue;
-
-        enumerate(used | bit, op == WX ? 1 : x, op == WY ? 1 : y,
-                  op == RY ? y : r0, op == RX ? x : r1,
-                  fence0, fence1, counts);
-    }
-}
-
-int main(void)
-{
-    puts("fence0 fence1 | (0,0) (0,1) (1,0) (1,1)");
-    for (int f0 = 0; f0 <= 1; ++f0) {
-        for (int f1 = 0; f1 <= 1; ++f1) {
-            unsigned counts[2][2] = {0};
-            enumerate(0, 0, 0, -1, -1, f0 != 0, f1 != 0, counts);
-            printf("%6d %6d | %5u %5u %5u %5u\n", f0, f1,
-                   counts[0][0], counts[0][1], counts[1][0], counts[1][1]);
-        }
-    }
-}
-~~~
-
-保存为 `fence_order.c`，用 `gcc -std=c11 -O2 -Wall -Wextra fence_order.c -o fence_order` 编译。运行后会得到以下表格。
-
-~~~text
-fence0 fence1 | (0,0) (0,1) (1,0) (1,1)
-     0      0 |     6     6     6     6
-     0      1 |     1     3     3     5
-     1      0 |     1     3     3     5
-     1      1 |     0     1     1     4
-~~~
-
-`used` 的每一位标记一种已经放入顺序的操作。有栅栏时，枚举只在相应写操作已经放入后才考虑读操作。以练习中的顺序为例，先选 `Rx`，得到 `r1 = 0`。随后选 `Wx`，便可以选 `Ry`，得到 `r0 = 0`。最后选 `Wy`，把这一排列计入 `counts[0][0]`。如果给 Hart 1 也加了栅栏，第一步就不能选 `Rx`。表里的数字是符合题设的排列数，不能用来估计实机上每种结果的频率。
-
-### 生产者写完数据以后怎样发布 {#coherence-release-acquire}
-
-换回生产者和消费者的例子。C11 提供 release/acquire 原子操作，让消费者读到发布标志时，也能取得此前写入的数据。生产者先写 `payload`，再以 release 方式写 `ready`。消费者只有在 acquire 加载读到这次发布的 `ready = 1` 后才读取 `payload`。
-
-~~~c
-#include <assert.h>
-#include <pthread.h>
-#include <stdatomic.h>
-#include <stdio.h>
-
-static atomic_int payload = 0;
-static atomic_int ready = 0;
-
-static void *producer(void *unused)
-{
-    (void)unused;
-    atomic_store_explicit(&payload, 42, memory_order_relaxed);
-    atomic_store_explicit(&ready, 1, memory_order_release);
-    return NULL;
-}
-
-static void *consumer(void *unused)
-{
-    (void)unused;
-    while (atomic_load_explicit(&ready, memory_order_acquire) == 0) {
-    }
-    int value = atomic_load_explicit(&payload, memory_order_relaxed);
-    assert(value == 42);
-    printf("payload=%d\n", value);
-    return NULL;
-}
-
-int main(void)
-{
-    pthread_t writer, reader;
-    if (pthread_create(&writer, NULL, producer, NULL) != 0)
-        return 1;
-    if (pthread_create(&reader, NULL, consumer, NULL) != 0)
-        return 1;
-    if (pthread_join(writer, NULL) != 0)
-        return 1;
-    if (pthread_join(reader, NULL) != 0)
-        return 1;
-    return 0;
-}
-~~~
-
-保存为 `release_acquire.c`，可用 `gcc -std=c11 -O2 -Wall -Wextra -pthread release_acquire.c -o release_acquire` 编译。程序退出等待后应输出 `payload=42`。这个结论可以沿四个操作逐项推导。
-
-1. 写 `payload = 42` 在同一线程内先于发布 `ready = 1`。
-2. 消费者退出循环的那次加载读取了 release 写入的 1。该 release 与读到它的 acquire 建立同步关系。循环中读到 0 的那些加载没有建立这条关系。
-3. 消费者在退出循环后才读取 `payload`。把两段线程内的先后和中间的同步关系接起来，得到写 `payload = 42` **先行发生**（happens-before）于消费者读 `payload`。
-4. 按 C11 对同一原子对象的写读一致性要求，消费者必须读到该次写入或修改顺序中更晚的写入。题设没有后续写入，因此只能读到 42。两处 `payload` 操作用 relaxed 已经足够，连接它们的顺序来自 `ready`。
-
-若把 `ready` 的两处操作也改成 relaxed，变量仍然是原子的，但上面的第 2 步失去同步关系。C11 此时允许读到 `ready = 1` 后仍读到 `payload = 0`。即使真机反复输出 42，也只能说明本次编译和运行没有观察到另一种结果。
-
-因此，分析多核执行时要先问是哪一种问题：一条缓存行的旧副本何时失效，是一致性问题；先写 payload、再发布 ready 的顺序如何约束，是内存模型和同步问题。把两者混称为“缓存同步”，会让人误以为一个核心观察到某条行的新值，就必然观察到此前所有其他行上的新值。
-
-### 写入新指令以后，取指端什么时候能看到 {#coherence-fence-i}
-
-前面一直讨论加载和存储。取指还有自己的路径：同一条缓存行的旧字节可能已经进了指令缓存，甚至被前端取出。数据侧读到新字节，只能证实那一次数据加载看到了修改。要让后续取指也使用新内容，需要处理架构规定的指令同步。
-
-以实现了 Zifencei 的 RV64 为例。某段代码在地址 `0x2000` 处原来有 `addi a0, x0, 5`，指令字为 `0x00500513`，小端存放为 `13 05 50 00`。设运行时已经暂停所有可能执行这段代码的线程，在可写阶段把该指令改成 `addi a0, x0, 9`。指令字变成 `0x00900513`，字节为 `13 05 90 00`。两个版本都只给 `a0` 赋常数。这里用一个对齐的 32 位指令来比较同一地址上两种取指结果。实际运行之前仍须满足映射的执行权限。
-
-| 事件 | 数据访问看到的内容 | 对取指能确定什么 |
-| --- | --- | --- |
-| 更新以前，hart 0 与 hart 1 都取过该指令 | 原指令字 `0x00500513` | 可能已经在各自的指令缓存或前端保存旧内容 |
-| hart 0 完成写入，并通过数据读取核对字节 | 新指令字 `0x00900513` | 仅凭这次数据读取，不能判断任一取指端已经完成同步 |
-| hart 0 执行 `FENCE.I`，之后在本 hart 重新取指 | 新指令字 | 本 hart 后续取指应看到此前已对本 hart 可见的修改，执行得到 9 |
-| hart 1 尚未执行相应指令同步 | 即使它的数据加载已能读到新字节 | 仍不能依靠 hart 0 的 `FENCE.I` 保证 hart 1 的取指结果 |
-
-规范给出的是取指可见性保证。若实现让数据与指令缓存彼此保持一致，`FENCE.I` 可能只需清理前端中已取到的旧指令。若指令缓存可以保留旧副本，还需要处理那份副本。两种做法都必须使栅栏后的取指满足同一个承诺。跨 hart 发布时，写入者先用数据栅栏使写入与通知建立规定的顺序，再让执行者完成各自的指令同步。只在写入者本地执行 `FENCE.I`，覆盖不了这两步。
-
-Linux v6.12 的 RISC-V `riscv_flush_icache` 接口可以由内核处理线程迁移。对于请求同步整个地址空间内相关线程的调用，内核先同步本 hart，再用 SBI 或核间调用同步选中的远端 hart。没有立即通知的 hart，可以在下一次切入该地址空间时补做本地同步。此版本实际按地址空间安排同步，系统调用中的地址范围参数未被用来缩小它。
-
-::: details 练习｜只有发布标志，执行端还没同步取指
-
-假设 hart 0 写完新指令后发布一个就绪标志，hart 1 用前文的 acquire 读取确认写入已对自己可见。现在 hart 1 能否仅凭该标志推断执行结果为 9？
-
-这一步保证的是数据层面的发布顺序。hart 1 仍要在看到新写入之后，完成一次本地指令同步，再进入这段代码。修改的是指令字时，要检查取指的同步。若还修改了页表中的执行权限或映射，则另外检查[地址翻译同步](./microarch-02a-translation.md#sv39-fence)。
-:::
-
-#### 没收到远端通知的核心，何时补做取指同步 {#coherence-icache-migration}
-
-沿用 `0x2000` 的指令从 5 改成 9 的例子。用三个 hart 追踪 Linux v6.12 的核间调用路径。系统调用在 hart 0 上执行，目标是地址空间 A，远程同步采用 IPI（核间中断）。为了看清各个步骤，令 hart 1 一直运行 A，直到系统调用返回。hart 2 此时运行 B，且未被列入 A 的 CPU 掩码。也假定本例没有由别的上下文切换规则提前完成取指同步。
-
-内核为 A 维护两份相关状态。`mm_cpumask(A)` 用来找需要立即发送通知的目标。它与地址空间切换和 TLB 管理有关，启用 ASID 时也可能保留曾运行 A 的 hart。因此这里直接给定它在发出通知时为 `{0, 1}`。`A->context.icache_stale_mask` 是另一份位图，切入 A 时用它判断是否要补做指令同步。它记录的是软件还会在哪里安排同步，可保守地保留标记。
-
-| 事件 | A 的 `icache_stale_mask` | 实际完成同步的 hart |
-| --- | --- | --- |
-| `flush_icache_mm()` 开始 | `{0, 1, 2}` | 无，先为所有 hart 设置标记 |
-| 调用者执行本地 `FENCE.I` | `{1, 2}` | hart 0 |
-| 远程调用完成 | `{1, 2}` | hart 1 的 IPI 回调已执行本地 `FENCE.I` |
-| hart 2 由 B 切入 A | `{1}` | hart 2 在切换路径检查并清位，再做本地同步 |
-| hart 1 日后切出 A 再切回 | 空 | 还会因保留的标记补做一次同步 |
-
-第三行中，v6.12 的 IPI 回调直接执行本地指令同步，未修改 A 的位图。系统调用成功返回后，hart 1 已经可以按新内容取指。保留标记意味着它将来切回 A 时可能再同步一次。hart 2 则从未获得该次远端通知。`switch_mm()` 先登记它已切入 A，再调用 `flush_icache_deferred()`。后者测试并清除对应位，执行保障数据可见顺序的内存屏障，再做本地取指同步。这样，即使 hart 2 以前取过旧指令，下一次进入 A 时也不能继续依赖旧内容。
-
-下面的 C11 教学模型只模拟一次更新，用指令中的常数代表不同版本，假定数据写入已通过内核要求的顺序传给同步端。它省略实际取指、上下文寄存器和并发，通过输出对照立即通知和延迟同步的区别。
-
-```c
-#include <stdio.h>
-
-struct AddressSpace {
-    unsigned stale;
-    unsigned instruction_memory;
-    unsigned fetch[3];
-};
-
-static void synchronize(struct AddressSpace *mm, unsigned hart)
-{
-    mm->fetch[hart] = mm->instruction_memory;
-}
-
-static void enter_address_space(struct AddressSpace *mm, unsigned hart)
-{
-    unsigned bit = 1u << hart;
-    if (mm->stale & bit) {
-        mm->stale &= ~bit;
-        synchronize(mm, hart);
-    }
-}
-
-int main(void)
-{
-    struct AddressSpace a = { 0x7, 9, { 5, 5, 5 } };
-    a.stale &= ~1u;
-    synchronize(&a, 0);
-    synchronize(&a, 1); /* 同步 IPI 回调不清 A 的位图 */
-    printf("after IPI: hart 1=%u, stale=0x%x\n", a.fetch[1], a.stale);
-
-    enter_address_space(&a, 2);
-    printf("hart 2 entered: hart 2=%u, stale=0x%x\n", a.fetch[2], a.stale);
-    enter_address_space(&a, 1);
-    printf("hart 1 reentered: hart 1=%u, stale=0x%x\n", a.fetch[1], a.stale);
-    return 0;
-}
-```
-
-```text
-after IPI: hart 1=9, stale=0x6
-hart 2 entered: hart 2=9, stale=0x2
-hart 1 reentered: hart 1=9, stale=0x0
-```
-
-::: details 练习｜发布时只有调用者在运行 A
-
-把 A 的 CPU 掩码改成 `{0}`，让 hart 1 和 hart 2 都还在运行 B。其他条件不变，hart 2 日后迁入 A。需要发送 IPI 吗？hart 2 最终怎样取到 9？
-
-这次没有远端 IPI 的目标。调用者做本地同步后，通过内存屏障把先前的写入和切入方的延迟同步建立顺序。hart 2 切入 A 时发现自己的待处理位，完成屏障和本地取指同步，随后取到新指令。它的位被清掉，而 hart 1 仍保留自己的标记。
-:::
-
-## 网卡收包后，CPU 何时能读到新数据 {#coherence-dma}
-
-收包驱动往往要处理两块共享内存。一块是**接收描述符**，其中有缓冲区的 DMA 地址、完成状态和包长。另一块是**数据缓冲区**，网卡把收到的字节写在这里。下面选一种常见的安排：描述符用 `dma_alloc_coherent()` 分配，数据缓冲区用 `dma_map_single(..., DMA_FROM_DEVICE)` 建立流式映射并反复使用。CPU 观察描述符来判断设备是否交还缓冲区，再用 CPU 指针访问数据。描述符和缓冲区各有自己的地址、缓存属性和访问顺序。
-
-### 同一物理行在两条访问路径上怎样变化
-
-用一个非一致 DMA 平台的模型。数据缓冲区映射到物理页 `0x40567000`，第一条缓存行占 `0x40567000` 到 `0x4056703f`。假定驱动已经建立映射，缓冲区暂时归设备使用。上轮留下的首字节是 `0x11`，本轮网卡要把它改为 `0x42`。设备通过 I/O 端发写事务，CPU 从自己的数据缓存加载。为突出差别，假定设备在写完数据后才在一致的描述符上发布完成，而 CPU 缓存仍可能有一个干净的旧副本，例如设备持有缓冲区期间由推测读入。设备没有使这个副本失效。
-
-| 时刻 | 一致描述符 | CPU 缓存中该行 | 设备可见的内存中首字节 |
-| --- | --- | --- | --- |
-| 本轮数据到达前 | 设备持有 | `0x11`，干净 | `0x11` |
-| 网卡写入包数据 | 设备持有 | `0x11`，干净 | `0x42` |
-| 网卡发布完成 | CPU 可以接手 | `0x11`，干净 | `0x42` |
-| 驱动完成面向 CPU 的 DMA 同步 | CPU 持有 | 旧行已失效 | `0x42` |
-| CPU 加载缓冲区 | CPU 持有 | 重新取得 `0x42` | `0x42` |
-
-第三行解释了为什么描述符已经显示完成，直接读数据仍可能看到旧值。答题时要指出两块不同的内存，以及缓存中哪一条行仍有效。在参与一致性的 I/O 路径上，设备写入可以通过一致性互连使 CPU 的旧副本失效，或由平台采取其他方式维持可见性。在非一致路径上，DMA 同步由平台实现所需的缓存维护或数据复制。对本题的干净旧行，失效后重新读取就足够。设备读取 CPU 写过的发送缓冲区时，问题反过来：如果最新值还在 CPU 的脏行里，要在交给设备前使最新值到达设备可见的位置。
-
-缓存维护的最小单位也是本例的陷阱。假定同一条 64 字节行的前 32 字节给设备收包，后 32 字节让 CPU 同时更新另一个对象。如果 CPU 保留一条脏行，写回整行可能把设备刚写入的前半段覆盖；如果直接丢弃整条脏行，后半段 CPU 的修改又可能丢失。两个对象虽然字节范围不重叠，交接时仍会互相影响。因此流式 DMA 区域要使用适合 DMA 的缓冲区，并让每次独立交接的区域避免与其他活跃对象共用边界缓存行。
-
-### 描述符的顺序与缓冲区的交接
-
-下面是 Linux 驱动接收路径的核心片段。题设的设备协议保证 `RX_CPU` 在数据和包长写出后才发布，同一个接收槽始终由一个 CPU 轮询。`slot->desc` 指向一致描述符，`slot->dma` 和 `slot->capacity` 来自初始化时检查成功的流式映射。`consume_packet()` 在返回前完成读取，不保留缓冲区指针；`RX_NOTIFY` 是题设设备的门铃值。
-
-```c
-static bool poll_slot(struct device *dev, struct rx_slot *slot,
-                      void __iomem *doorbell)
-{
-    struct rx_desc *desc = slot->desc;
-
-    if (le32_to_cpu(READ_ONCE(desc->owner)) != RX_CPU)
-        return false;
-
-    dma_rmb();
-    unsigned int len = le32_to_cpu(READ_ONCE(desc->packet_len));
-    if (len > 0 && len <= slot->capacity) {
-        dma_sync_single_for_cpu(dev, slot->dma, slot->capacity,
-                                DMA_FROM_DEVICE);
-        consume_packet(slot->buf, len);
-        dma_sync_single_for_device(dev, slot->dma, slot->capacity,
-                                   DMA_FROM_DEVICE);
-    }
-
-    WRITE_ONCE(desc->packet_len, cpu_to_le32(0));
-    dma_wmb();
-    WRITE_ONCE(desc->owner, cpu_to_le32(RX_DEVICE));
-    writel(RX_NOTIFY, doorbell);
-    return true;
-}
-```
-
-`dma_rmb()` 排定 CPU 的观察顺序：先确认设备交还了描述符，再读取设备写的包长。它依赖设备按协议发布完成，单靠 CPU 栅栏无法补救设备提前报告。`dma_sync_single_for_cpu()` 对应表中的数据缓冲区交接，驱动在它之后才碰包数据。循环复用时，驱动结束 CPU 访问后再走面向设备的同步，然后重填描述符，并用 `dma_wmb()` 把字段更新排在交出所有权之前。描述符状态在一致内存里，门铃在 MMIO 中，门铃的顺序要看 `writel()` 等 I/O 接口的保证。异常包长的分支跳过 CPU 对缓冲区的访问，因此这轮只处理描述符。驱动卸载或释放缓冲区时，还要确保设备停止访问，再解除流式映射。
-
-### 用 C 复算何时会读到上一包
-
-下面把物理行简化成其中一个字节。`read_cpu()` 在缓存有效时使用缓存的值，否则重新取数。程序依次比较直接读、完成后同步，以及过早同步并读取。它只复算上面的缓存状态，函数调用顺序由题设给定。
-
-```c
-#include <stdbool.h>
-#include <stdio.h>
-
-struct Line {
-    unsigned memory;
-    unsigned cached;
-    bool valid;
-};
-
-static unsigned read_cpu(struct Line *line)
-{
-    if (!line->valid) {
-        line->cached = line->memory;
-        line->valid = true;
-    }
-    return line->cached;
-}
-
-static void sync_for_cpu(struct Line *line)
-{
-    line->valid = false;
-}
-
-int main(void)
-{
-    struct Line direct = {0x11, 0x11, true};
-    struct Line ordered = direct;
-    struct Line early = direct;
-
-    direct.memory = 0x42;
-    printf("complete, no sync:     0x%02x\n", read_cpu(&direct));
-
-    ordered.memory = 0x42;
-    sync_for_cpu(&ordered);
-    printf("complete, then sync:   0x%02x\n", read_cpu(&ordered));
-
-    sync_for_cpu(&early);
-    (void)read_cpu(&early);
-    early.memory = 0x42;
-    printf("sync and read early:   0x%02x\n", read_cpu(&early));
-    return 0;
-}
-```
-
-```text
-complete, no sync:     0x11
-complete, then sync:   0x42
-sync and read early:   0x11
-```
-
-第三行里，第一次 CPU 读取发生在设备写入之前，把 `0x11` 又装回了缓存。设备后来写入 `0x42`，仍没有使它失效。这个分支说明同步调用放在哪里很重要。诊断真实驱动时，先查三件事：设备拿到的地址是否经 [IOMMU](./microarch-02b-iommu.md#iommu-device-translation) 指向正确页面，设备是否已经完成本轮写入，以及 CPU 的后续读取是否从正确副本取数。改变任一个条件，都可能让 CPU 看不到本轮收到的数据。
-
-::: details 练习｜把描述符和缓冲区都改成一致分配
-
-假定网卡仍按原顺序写数据并交还描述符，且数据缓冲区也改为 `dma_alloc_coherent()` 分配。哪一步可以去掉，哪一步仍有关？
-
-数据缓冲区可直接依靠一致映射的可见性保证，因此不再使用流式映射的 `dma_sync_single_for_cpu()` 和 `dma_sync_single_for_device()`。观察所有权后再读包长和数据的顺序依然有约束，所以仍需按设备协议使用 `dma_rmb()`。设备也必须先写完数据，再交还所有权。
-:::
-
-### 交给网卡前写回，收回来后为什么要失效 {#coherence-dma-zicbom}
-
-前面把 `dma_sync_single_for_cpu()` 画成一次缓存交接。现在看 RISC-V 平台怎样实现它。题设采用非一致 DMA，CPU 的缓存与设备在同一个系统可见点交换数据，设备的写入不会自动撤销 CPU 的旧副本。RISC-V 的 Zicbom 扩展以缓存块为单位定义三种维护操作。指令的 `rs1` 提供有效地址，处理器先翻译出对应物理块，再对这块执行操作。
-
-| 指令 | 指定缓存块发生什么 | 在 DMA 交接中解决什么问题 |
-| --- | --- | --- |
-| `cbo.clean` | 若有改动待写回，将数据送到 CPU 和非一致设备共同可见的位置 | CPU 写过的最新数据可以交给设备，CPU 仍可保有副本 |
-| `cbo.inval` | 执行失效语义时，撤销 CPU 一致性范围内的缓存副本 | 设备写过数据后，CPU 后续加载需要重新取得数据 |
-| `cbo.flush` | 对同一块原子地执行 clean 再 invalidate | 写回最新数据并撤销当前的副本 |
-
-规范给的是两类访问者共同可见的位置。它不要求每次都一直写到 DRAM 芯片。`cbo.inval` 还受特权环境配置约束，在某些设置下会产生异常或执行 flush 语义。下面假定运行内核的环境已经为 Zicbom 配好相应权限，并且 `cbo.inval` 按失效语义执行。
-
-沿用接收缓冲区的两个值 `0x11`、`0x42`，但给旧状态补上一个细节。CPU 交还缓冲区前，缓存中还有一份脏的旧包，首字节为 `0x11`。如果这个脏副本一直保留，网卡写入 `0x42` 后，CPU 侧可能在稍后替换这块时又把旧包写回。先做 `clean`，能在设备开始写前处理这笔待写回的数据。不过，CPU 缓存中仍可能留着 `0x11` 的干净副本，所以设备完成后还要失效。
-
-| 交接时刻 | CPU 缓存首字节 | 共同可见位置首字节 | 此时谁可处理缓冲区 |
-| --- | --- | --- | --- |
-| 交给设备之前 | `0x11`，脏 | 旧值可能不同 | CPU 即将结束访问 |
-| 面向设备同步完成 | `0x11`，可能仍驻留，已非脏 | `0x11` | 设备可按描述符访问 |
-| 网卡完成写入 | 可能仍有干净的 `0x11` | `0x42` | 驱动可以开始面向 CPU 的同步 |
-| CPU 侧失效后再次加载 | 重新取得 `0x42` | `0x42` | CPU 可读取新包 |
-
-Linux v6.12 的 RISC-V 非一致 DMA 路径正好把这些步骤放在两个接口中。以启用 CPU 侧同步、采用标准 Zicbom 且无平台专用覆盖的配置为例，`arch_sync_dma_for_device(..., DMA_FROM_DEVICE)` 在设备开始写之前走写回路径，`arch_sync_dma_for_cpu(..., DMA_FROM_DEVICE)` 在驱动接手时走失效路径。发送缓冲区使用 `DMA_TO_DEVICE`，设备只读数据，前一步仍要使 CPU 的修改可见，后一步没有设备写入造成的旧副本要撤销。具体驱动通过 DMA API 交接缓冲区，由平台选择必要的操作。设备完成的判定和描述符顺序仍按上一节处理。
-
-维护范围以块为单位。设平台的维护块长为 64 B，DMA 缓冲区覆盖物理地址 `[0x40567000, 0x40567080)`。如果网卡写了前 100 字节，即使最后一块只包含 36 字节的本包数据，两块都需要维护。下面的汇编给出每次交接要操作的两个地址，假定 `a0` 是缓冲区起点的内核虚拟地址。`clean` 在把描述符交给网卡之前做，`inval` 在收到设备完成以后做。两段之间省略了网卡写入、通知和相应的顺序处理。
-
-```asm
-# 向设备交接前
-addi t0, a0, 64
-cbo.clean (a0)
-cbo.clean (t0)
-
-# 收到设备完成后，a0 仍为原缓冲区起点
-addi t0, a0, 64
-cbo.inval (a0)
-cbo.inval (t0)
-```
-
-::: details 练习｜交给设备前改做 flush，完成后还需要处理吗
-
-把前两次 `clean` 换成 `flush`，是否可以省掉设备完成后的失效？
-
-如果平台允许 CPU 在设备持有期间推测读入该块，先失效也只能撤销当时的副本。网卡写入前，CPU 仍可能重新缓存旧值。设备完成后再按平台规则同步，才能处理这段时间新装入的旧副本。
 :::
 
 ## 一致性为什么与微架构安全有关 {#coherence-security}
@@ -1010,25 +590,30 @@ Prime+Probe 观察的是另一种现象。观察者先占用一组缓存位置�
 
 数据缓存一致性也参与页表项的读取。内核改写一条 PTE 后，各核仍须处理 TLB 中先前保存的翻译。具体过程见[跨核同步旧翻译](./microarch-02a-translation.md#sv39-shootdown)。
 
+<span id="coherence-vs-consistency" data-moved-section="./microarch-01h-memory-order.html#coherence-vs-consistency" aria-hidden="true"></span>
+<span id="coherence-store-buffering" data-moved-section="./microarch-01h-memory-order.html#coherence-store-buffering" aria-hidden="true"></span>
+<span id="coherence-fence-order" data-moved-section="./microarch-01h-memory-order.html#coherence-fence-order" aria-hidden="true"></span>
+<span id="coherence-fence-model" data-moved-section="./microarch-01h-memory-order.html#coherence-fence-model" aria-hidden="true"></span>
+<span id="coherence-release-acquire" data-moved-section="./microarch-01h-memory-order.html#coherence-release-acquire" aria-hidden="true"></span>
+<span id="coherence-fence-i" data-moved-section="./microarch-01h-memory-order.html#coherence-fence-i" aria-hidden="true"></span>
+<span id="coherence-icache-migration" data-moved-section="./microarch-01h-memory-order.html#coherence-icache-migration" aria-hidden="true"></span>
+<span id="coherence-dma" data-moved-section="./microarch-01i-dma.html#coherence-dma" aria-hidden="true"></span>
+<span id="同一物理行在两条访问路径上怎样变化" data-moved-section="./microarch-01i-dma.html#%E5%90%8C%E4%B8%80%E7%89%A9%E7%90%86%E8%A1%8C%E5%9C%A8%E4%B8%A4%E6%9D%A1%E8%AE%BF%E9%97%AE%E8%B7%AF%E5%BE%84%E4%B8%8A%E6%80%8E%E6%A0%B7%E5%8F%98%E5%8C%96" aria-hidden="true"></span>
+<span id="描述符的顺序与缓冲区的交接" data-moved-section="./microarch-01i-dma.html#%E6%8F%8F%E8%BF%B0%E7%AC%A6%E7%9A%84%E9%A1%BA%E5%BA%8F%E4%B8%8E%E7%BC%93%E5%86%B2%E5%8C%BA%E7%9A%84%E4%BA%A4%E6%8E%A5" aria-hidden="true"></span>
+<span id="用-c-复算何时会读到上一包" data-moved-section="./microarch-01i-dma.html#%E7%94%A8-c-%E5%A4%8D%E7%AE%97%E4%BD%95%E6%97%B6%E4%BC%9A%E8%AF%BB%E5%88%B0%E4%B8%8A%E4%B8%80%E5%8C%85" aria-hidden="true"></span>
+<span id="coherence-dma-zicbom" data-moved-section="./microarch-01i-dma.html#coherence-dma-zicbom" aria-hidden="true"></span>
+
 ## 参考文献
 
 - [Sorin、Hill、Wood 的《内存一致性与缓存一致性入门》，第 2 章的一致性规则、第 6 章的 MOESI 状态与第 8.4 节的 MOSI 目录事务](https://pages.cs.wisc.edu/~markhill/papers/primer2020_2nd_edition.pdf)
 - [C11 草案 N1570：原子操作与内存顺序](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)
 - [gem5 Ruby MESI Two Level 的结构、权限和过渡状态](https://www.gem5.org/documentation/general_docs/ruby/MESI_Two_Level/)
 - 图 1 来自 gem5 Bootcamp 2024 的《Modeling Cache Coherence in gem5》，本站加了白底、边距及控制器与互连之间的连线。[原图](https://github.com/gem5bootcamp/2024/blob/3ea9b7e3598cd15e8c0ea688fa850249eab0fad5/slides/03-Developing-gem5-models/06-modeling-cache-coherence-imgs/ruby-inside.drawio.svg) · [CC BY 4.0 许可](https://creativecommons.org/licenses/by/4.0/)
-- [RISC-V RVWMO 解释材料：存储缓冲转发与允许的 litmus 结果](https://docs.riscv.org/reference/isa/v20260120/unpriv/mm-eplan.html)
 - [gem5 v24.1.0.3 的 L1 状态和事务表](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/ruby/protocol/MESI_Two_Level-L1cache.sm)
 - [gem5 v24.1.0.3 的 L2 目录字段和过渡状态](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/ruby/protocol/MESI_Two_Level-L2cache.sm)
-- [RISC-V 的 RVWMO 内存顺序模型](https://docs.riscv.org/reference/isa/unpriv/rvwmo.html)
 - [RISC-V 非特权规范，Zalrsc 的保留集合、条件写入和进展保证](https://docs.riscv.org/reference/isa/_attachments/riscv-unprivileged.pdf)
 - [RISC-V 非特权规范，Zaamo 的操作数、返回值和内存顺序](https://docs.riscv.org/reference/isa/unpriv/a-st-ext.html)
 - gem5 v24.1.0.3 的 AMO 实现。[RISC-V 指令译码](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/arch/riscv/isa/decoder.isa) · [经典缓存对 SwapReq 的处理](https://github.com/gem5/gem5/blob/b9da2bfe1e21f6efa2730edd4e80e58c5d965458/src/mem/cache/base.cc)
-- [RISC-V Zifencei，数据存储和后续取指的同步](https://docs.riscv.org/reference/isa/unpriv/zifencei.html)
-- [Linux v6.12 RISC-V 指令缓存同步的系统调用入口](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/kernel/sys_riscv.c) · [按地址空间分派](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/mm/cacheflush.c) · [切入时补做同步](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/mm/context.c)
-- [Linux 6.12 动态 DMA 映射指南，收包缓冲区的流式映射与重复使用](https://docs.kernel.org/6.12/core-api/dma-api-howto.html)
-- [Linux 6.12 DMA API，一致内存、方向和边界对齐](https://docs.kernel.org/6.12/core-api/dma-api.html)
-- [Linux 6.12 内存屏障文档，DMA 描述符所有权和 MMIO 门铃](https://docs.kernel.org/6.12/core-api/wrappers/memory-barriers.html)
-- [RISC-V 非特权规范，Zicbom 的缓存块维护操作](https://docs.riscv.org/reference/isa/unpriv/cmo.html) · [Linux v6.12 RISC-V 非一致 DMA 的同步实现](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/mm/dma-noncoherent.c)
 
 <nav class="article-nav" aria-label="系列文章导航">
 
