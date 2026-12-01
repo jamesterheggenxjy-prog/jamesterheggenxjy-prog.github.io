@@ -142,7 +142,7 @@ int main(int argc, char **argv)
 }
 ```
 
-用 GCC 编译。下面先构建只做求和和墙钟计时的版本，关闭链接时优化。`-fno-tree-vectorize` 使教学例子的主循环保持在便于跟读的标量路径。两种运行的首行都是 `sum=13194126950400`，可以用 $24 \times (1048576-1)\times 1048576/2$ 复核。
+把两个源文件放在同一目录，在一条 GCC 命令中编译链接。`main.c` 提供输入和计时，`sum_kernel.c` 提供 `sum_pass` 的实现。保留独立的求和函数并关闭链接时优化，便于用 `objdump` 核对两种输入经过了同一段循环。`-fno-tree-vectorize` 让这个例子保留便于跟读的标量路径。
 
 ```bash
 gcc -O2 -fno-tree-vectorize -fno-lto main.c sum_kernel.c -o array_sum
@@ -150,6 +150,17 @@ gcc -O2 -fno-tree-vectorize -fno-lto main.c sum_kernel.c -o array_sum
 ./array_sum shuffle
 objdump -d --disassemble=sum_pass ./array_sum
 ```
+
+在 Windows PowerShell 中使用 MinGW-w64 时，可用同样的源代码和编译选项。
+
+```powershell
+gcc -O2 -fno-tree-vectorize -fno-lto main.c sum_kernel.c -o array_sum.exe
+.\array_sum.exe seq
+.\array_sum.exe shuffle
+objdump -d --disassemble=sum_pass .\array_sum.exe
+```
+
+两种运行的首行都应是 `sum=13194126950400`，可用 $24 \times (1048576-1)\times 1048576/2$ 复核。确认求和结果一致以后再比较时间。时间由本机运行得出，受缓存、预取和调度等条件影响。
 
 下面是使用相同编译选项，在 GCC 15.2.0 的 Windows x86-64 目标上得到的循环体。省去地址、机器码和循环前后的指令。Linux 目标的参数寄存器可能不同，可以用同一条 `objdump` 命令查看自己的结果。
 
