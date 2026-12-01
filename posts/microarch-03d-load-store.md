@@ -436,6 +436,16 @@ int main(void)
     show("after refetch", stores, retried);
     printf("dependent add: %" PRIu64 " -> %" PRIu64 "\n",
            from_cache.value + 1, retried.value + 1);
+
+    stores[0].address_ready = false;
+    LoadResult from_younger = load(cache, stores, 2, both, low);
+    stores[0].address_ready = true;
+    bool covered_failed = order_failed(stores, 0, both, low, from_younger);
+    printf("covered by younger store: value=%" PRIu64 " replay=%d\n",
+           from_younger.value, covered_failed);
+    if (from_younger.source != STQ || from_younger.index != 1 ||
+        from_younger.value != 9 || covered_failed)
+        return 1;
 }
 ~~~
 
@@ -453,13 +463,16 @@ with older store: STQ[7] forward 0x7
 order failure: cache=1 older=1
 after refetch: STQ[0] forward 0x9
 dependent add: 6 -> 10
+covered by younger store: value=9 replay=0
 ~~~
 
 前五行检查地址、字节掩码和程序顺序。`wrap` 先从较新的数组元素开始，选中槽 0。`late data` 选中同一项，但要等待。跑到 `partial` 时，槽 0 的写掩码变成 `0x30`，对四字节读取只覆盖一部分。若两笔存储依次写入缓存，读取位置的四个字节应是 `cd ab 22 11`，即 `0x1122abcd`。
 
 接下来的三行用两个半字覆盖同一个读范围。模型知道本例被更新的缓存字节起初为 0，所以用移位和按位或模拟两次写入。每完成一笔写入，就从这次读的依赖集合中清除对应项。当只剩较新的存储时仍要等待，等两笔都完成才从缓存取得四字节。
 
-后五行先用 `only_s` 模拟原例，再用 `both` 加入更早的 `S0`。S 的地址未知时，两次加载分别取到 5 和 7。S 补齐地址后，两次都需要恢复，因为原来源都早于应当生效的 S。程序在重取指后选择了「S 仍在 STQ」这条路径，所以 `ld` 转发 9，之后的加法得到 10。
+从 `before address` 到 `dependent add` 的五行先用 `only_s` 模拟原例，再用 `both` 加入更早的 `S0`。S 的地址未知时，两次加载分别取到 5 和 7。S 补齐地址后，两次都需要恢复，因为原来源都早于应当生效的 S。程序在重取指后选择了「S 仍在 STQ」这条路径，所以 `ld` 转发 9，之后的加法得到 10。
+
+最后一行交换了迟到者。S0 的地址先设为无效，S 已就绪并完整覆盖加载，L 因此转发 S 的 9。S0 后来确认同址，仍比已经提供数据的 S 更老。此时只匹配物理地址和字节范围还不够，`order_failed` 也要检查数据来自哪一项，得到 `replay=0`。
 
 ::: details 练习：把加载位置移到原存储的后一半
 
