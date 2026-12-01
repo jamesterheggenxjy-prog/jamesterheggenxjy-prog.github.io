@@ -1211,6 +1211,7 @@ int main(void)
 {
     run("4 KiB", (struct Walk){0});
     run("2 MiB", (struct Walk){.big_g_page = true});
+    run("deny VS middle read", (struct Walk){.deny_g_ppn = 0x94});
     run("deny VS leaf read", (struct Walk){.deny_g_ppn = 0x98});
     run("deny data read", (struct Walk){.deny_g_ppn = 0x123});
     return 0;
@@ -1220,9 +1221,14 @@ int main(void)
 ```text
 4 KiB: G=12 VS=3 SPA=0x401235e8
 2 MiB: G=8 VS=3 SPA=0x401235e8
+deny VS middle read: G=6 VS=1 fault GPA=0x94010 htval=0x25004
 deny VS leaf read: G=9 VS=2 fault GPA=0x98018 htval=0x26006
 deny data read: G=12 VS=3 fault GPA=0x1235e8 htval=0x48d7a
 ```
+
+`g_reads` 在每次读取 G 阶段表项时累加，包括读到拒绝访问的叶子。`vs_reads` 等 G 阶段返回可以访问的地址才累加。把拒绝位置从末级移到中间一级时，第一笔 VS 根表读取照常完成。第二笔只读了三个 G 表项，并未读到 VS 中间表项。因此 `G=6`、`VS=1`，故障地址是 `0x94010`。原加载想读的是 `0x404035e8`，此时还没有算出它的最终取数地址。
+
+程序把故障 GPA 右移两位，打印平台提供该地址时的 `htval`。按 H 扩展，陷入 HS 模式时也允许 `htval` 为 0。若实现报告了本例这种隐式读取的非零故障 GPA，应结合 `htinst` 区分是 VS 表项读取还是原指令的访存。日志只有 `htval=0` 时，不能反推出访问的是 GPA 0。
 
 第三行只完成两次 VS 表项读取，因为第三项对应的 GPA 在 G 阶段就失败了。第四行已经完成全部 15 次表项读取，最后一次 G 权限检查仍能阻止实际数据加载。程序打印的是翻译地址和题设有地址报告时的 `htval`，并未模拟取数和异常交付的周期。
 
@@ -1247,6 +1253,7 @@ deny data read: G=12 VS=3 fault GPA=0x1235e8 htval=0x48d7a
 - [RISC-V International 特权规范 v20250508，第 3.7 节，PMP 区间、权限和与分页的同步](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf#page=74)
 - [RISC-V International 特权规范 v20250508，监管者页表遍历算法与 A/D 位原子更新](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf)
 - [RISC-V International 特权规范 v20250508，第 21.5 节，两阶段地址翻译](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf#page=188) · [第 21.2 节，`htval` 中的客户机物理地址](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf#page=175)
+- [RISC-V International H 扩展 v20250508，客户机页错误与 `htval`、`htinst` 的报告规则](https://docs.riscv.org/reference/isa/v20250508/priv/hypervisor.html)
 - [RISC-V International 特权规范 v20250508，第 21.3.2 节，`HFENCE.VVMA` 与 `HFENCE.GVMA`](https://docs.riscv.org/reference/isa/v20250508/_attachments/riscv-privileged.pdf#page=183)
 - 图 2 截取自该规范图 68，沿用原图的布局。[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 - [OpenHW CVA6 的 MMU、TLB 以及 PTW 接口说明](https://docs.openhwgroup.org/projects/cva6-user-manual/03_cva6_design/MMU.html)
