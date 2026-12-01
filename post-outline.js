@@ -8,9 +8,6 @@ panel.innerHTML = `<summary aria-label="文章小节">
 </summary><nav aria-label="文章小节"><ul></ul></nav>`
 
 const list = panel.querySelector('ul')
-panel.addEventListener('click', (event) => {
-  if (event.target.closest('a')) panel.open = false
-})
 panel.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && panel.open) {
     event.stopPropagation()
@@ -51,7 +48,7 @@ function updateOutline() {
 
 const stylesheet = document.createElement('link')
 stylesheet.rel = 'stylesheet'
-stylesheet.href = new URL('./post-outline.css', import.meta.url)
+stylesheet.href = new URL('./post-outline.css?v=2', import.meta.url)
 stylesheet.addEventListener('load', () => {
   updateOutline()
   new MutationObserver(updateOutline).observe(document.body, { childList: true, subtree: true })

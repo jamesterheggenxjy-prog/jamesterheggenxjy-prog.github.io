@@ -1,6 +1,7 @@
 body:has(.post-outline[open]) {
   --outline-column: clamp(180px, 24vw, 300px);
   --outline-gap: 16px;
+  --article-side-margin: max(0px, (100% - 1200px) / 2);
 }
 
 .post-outline {
@@ -13,6 +14,7 @@ body:has(.post-outline[open]) {
 
 .post-outline[open] {
   inset-block-start: max(72px, 12dvh);
+  inset-inline-end: max(12px, var(--article-side-margin));
   width: calc(var(--outline-column) - var(--outline-gap));
 }
 
@@ -70,8 +72,8 @@ body:has(.post-outline) .view-box .content nav.table-of-contents {
 
 body:has(.post-outline[open]) .view-box.container {
   box-sizing: border-box;
-  width: calc(100% - var(--outline-column) - var(--outline-gap));
-  margin-inline-start: max(0px, calc((100% - var(--outline-column) - var(--outline-gap) - 1200px) / 2));
+  width: calc(min(100%, 1200px) - var(--outline-column) - var(--outline-gap));
+  margin-inline-start: var(--article-side-margin);
   margin-inline-end: auto;
 }
 
