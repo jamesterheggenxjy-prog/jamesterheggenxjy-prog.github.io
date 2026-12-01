@@ -1,8 +1,18 @@
 .post-outline-rail {
+  --outline-top: max(80px, calc(env(safe-area-inset-top) + 8px));
+  --outline-button-size: 54px;
   position: fixed;
-  top: 34dvh;
+  top: var(--outline-top);
   right: 0;
   z-index: 101;
+}
+
+@media (min-width: 1360px) {
+  .post-outline-rail { --outline-top: max(8px, env(safe-area-inset-top)); }
+}
+
+@media (max-width: 768px) {
+  .post-outline-rail { --outline-top: max(72px, calc(env(safe-area-inset-top) + 8px)); }
 }
 
 .post-outline { color: var(--font-color-grey); }
@@ -17,8 +27,8 @@
 
 .post-outline summary {
   display: grid;
-  width: calc(44px + env(safe-area-inset-right));
-  height: 44px;
+  width: calc(var(--outline-button-size) + env(safe-area-inset-right));
+  height: var(--outline-button-size);
   padding-right: env(safe-area-inset-right);
   place-items: center;
   border-radius: 12px 0 0 12px;
@@ -27,15 +37,16 @@
   color: var(--icon-color);
 }
 
+.post-outline summary svg { width: 25px; height: 25px; }
 .post-outline summary::-webkit-details-marker { display: none; }
 .post-outline summary:hover, .post-outline[open] summary { border-color: var(--icon-color); }
 
 .post-outline nav {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 8px);
   right: 0;
-  width: min(288px, calc(100vw - 48px));
-  max-height: min(460px, calc(66dvh - 62px));
+  width: min(390px, calc(100vw - 24px));
+  max-height: min(680px, calc(100dvh - var(--outline-top) - var(--outline-button-size) - 20px - env(safe-area-inset-bottom)));
   border-radius: 12px 0 0 12px;
   padding: 8px;
   padding-right: max(8px, env(safe-area-inset-right));
@@ -48,9 +59,9 @@
 .post-outline a {
   display: block;
   border-radius: 6px;
-  padding: 8px 10px;
+  padding: 9px 12px;
   color: inherit;
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1.5;
   overflow-wrap: anywhere;
   text-decoration: none;
