@@ -51,6 +51,14 @@ function followMovedSection() {
 
 function updateOutline() {
   const article = document.querySelector('.view-box .content')
+  // The existing published article still carries the previous chapter's old navigation link.
+  if (location.pathname.endsWith('/microarch-04d-spectre-v1.html')) {
+    const previous = article?.querySelector('.article-nav a[rel="prev"][href$="microarch-06d-core-scheduling.html"]')
+    if (previous) {
+      previous.setAttribute('href', './microarch-07a-rowhammer.html')
+      previous.querySelector('strong').textContent = 'DRAM 行被反复打开时，邻近数据为何会翻转'
+    }
+  }
   const renderedPage = article?.querySelector('h2[id], h3[id], h4[id]')
   if (renderedPage === currentArticle && location.pathname === currentPath &&
       (rail.isConnected || !renderedPage)) return

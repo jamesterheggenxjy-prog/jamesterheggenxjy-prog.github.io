@@ -90,11 +90,9 @@ bookTitle: 微架构安全
 先用第四章的 ROB 和加载队列分清三个时点：何时发现错误、何时撤销或交付异常、已发出的访存是否仍有影响。再分别读 Spectre v1 的分支预测与 Meltdown 的权限异常。最后对照页表隔离和预测相关的缓解措施，判断它们各自改变了哪一步。
 
 - 第一节　[Spectre v1 中的边界检查为何会被越过](./microarch-04d-spectre-v1.md)
-- 第二节　[Spectre v1 源码讲解](./microarch-04g-spectre-v1-source.md)
-- 第三节　[Meltdown 中的越权加载如何影响后续指令](./microarch-04e-meltdown.md)
-- 第四节　[Meltdown 源码讲解](./microarch-04h-meltdown-source.md)
-- 第五节　[进入内核时怎样切换页表](./microarch-04f-page-table-isolation.md)
-- 第六节　[Spectre 变体中的分支与访存推测](./microarch-04c-variants.md)
+- 第二节　[Meltdown 中的越权加载如何影响后续指令](./microarch-04e-meltdown.md)
+- 第三节　[进入内核时怎样切换页表](./microarch-04f-page-table-isolation.md)
+- 第四节　[Spectre 变体中的分支与访存推测](./microarch-04c-variants.md)
 
 ### 第九章　综合分析
 
