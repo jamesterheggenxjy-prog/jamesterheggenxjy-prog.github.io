@@ -55,7 +55,7 @@ function updateOutline() {
 
 const stylesheet = document.createElement('link')
 stylesheet.rel = 'stylesheet'
-stylesheet.href = new URL('./post-outline.css?v=3', import.meta.url)
+stylesheet.href = new URL('./post-outline.css?v=4', import.meta.url)
 stylesheet.addEventListener('load', () => {
   updateOutline()
   new MutationObserver(updateOutline).observe(document.body, { childList: true, subtree: true })

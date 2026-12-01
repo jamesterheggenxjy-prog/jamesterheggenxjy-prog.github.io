@@ -1,51 +1,27 @@
-main:has(> .post-outline-rail > .post-outline[open]) {
-  --outline-column: clamp(180px, 24vw, 300px);
-  --outline-gap: 12px;
-  display: grid;
-  grid-template-columns: 1fr minmax(0, calc(min(100%, 1200px) - var(--outline-column) - var(--outline-gap)))
-    var(--outline-gap) var(--outline-column) 1fr;
-}
-
-main:has(> .post-outline-rail > .post-outline[open]) > :not(.view-box, .post-outline-rail) {
-  grid-column: 1 / -1;
-}
-
-.post-outline-rail:not(:has([open])) {
+.post-outline-rail {
   position: fixed;
-  inset-block-start: 42%;
-  inset-inline-end: max(12px, env(safe-area-inset-right));
+  top: 34dvh;
+  right: 0;
   z-index: 101;
-}
-
-.post-outline-rail:has([open]) {
-  grid-column: 4;
-  min-width: 0;
-  border-inline-start: 1px solid var(--pot-border-left);
-  border-start-end-radius: 16px;
-  border-end-end-radius: 16px;
-  background: var(--foreground-color);
 }
 
 .post-outline { color: var(--font-color-grey); }
 
-.post-outline[open] {
-  position: sticky;
-  inset-block-start: 76px;
-  padding: 8px;
-}
-
-.post-outline summary {
+.post-outline summary, .post-outline nav {
+  box-sizing: border-box;
   border: 1px solid var(--pot-border-left);
+  border-right: 0;
   background: var(--foreground-color);
-  box-shadow: 0 4px 16px rgba(var(--blue-shadow-color), 0.16);
+  box-shadow: -3px 4px 16px rgba(var(--blue-shadow-color), 0.16);
 }
 
 .post-outline summary {
   display: grid;
-  width: 44px;
+  width: calc(44px + env(safe-area-inset-right));
   height: 44px;
+  padding-right: env(safe-area-inset-right);
   place-items: center;
-  border-radius: 12px;
+  border-radius: 12px 0 0 12px;
   cursor: pointer;
   list-style: none;
   color: var(--icon-color);
@@ -53,12 +29,16 @@ main:has(> .post-outline-rail > .post-outline[open]) > :not(.view-box, .post-out
 
 .post-outline summary::-webkit-details-marker { display: none; }
 .post-outline summary:hover, .post-outline[open] summary { border-color: var(--icon-color); }
-.post-outline[open] summary { margin-inline-start: auto; margin-block-end: 8px; box-shadow: none; }
 
 .post-outline nav {
-  box-sizing: border-box;
-  max-height: calc(100dvh - 152px);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(288px, calc(100vw - 48px));
+  max-height: min(460px, calc(66dvh - 62px));
+  border-radius: 12px 0 0 12px;
   padding: 8px;
+  padding-right: max(8px, env(safe-area-inset-right));
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -83,31 +63,4 @@ main:has(> .post-outline-rail > .post-outline[open]) > :not(.view-box, .post-out
 
 body:has(.post-outline) .view-box .content nav.table-of-contents {
   display: none;
-}
-
-main:has(> .post-outline-rail > .post-outline[open]) > .view-box.container {
-  grid-column: 2;
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  margin-inline: 0;
-}
-
-@media (max-width: 768px) {
-  main:has(> .post-outline-rail > .post-outline[open]) {
-    --outline-column: clamp(112px, 37vw, 180px);
-    --outline-gap: 6px;
-    grid-template-columns: 0 minmax(0, 1fr) var(--outline-gap) var(--outline-column) 0;
-  }
-
-  main:has(> .post-outline-rail > .post-outline[open]) > .view-box.container {
-    padding: 12px;
-    overflow-wrap: anywhere;
-  }
-
-  .post-outline[open] { padding: 4px; }
-  .post-outline nav { padding: 4px; }
-  .post-outline a { padding-inline: 6px; }
-  .post-outline a.level-h3 { padding-inline-start: 12px; }
-  .post-outline a.level-h4 { padding-inline-start: 18px; }
 }
