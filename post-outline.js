@@ -1,3 +1,5 @@
+const rail = document.createElement('aside')
+rail.className = 'post-outline-rail'
 const panel = document.createElement('details')
 panel.className = 'post-outline'
 panel.innerHTML = `<summary aria-label="文章小节">
@@ -6,6 +8,7 @@ panel.innerHTML = `<summary aria-label="文章小节">
     <path d="M9 6h11M9 12h11M9 18h11M4 6h.1M4 12h.1M4 18h.1" />
   </svg>
 </summary><nav aria-label="文章小节"><ul></ul></nav>`
+rail.append(panel)
 
 const list = panel.querySelector('ul')
 panel.addEventListener('keydown', (event) => {
@@ -20,6 +23,7 @@ let currentArticle
 let currentPath
 function updateOutline() {
   const article = document.querySelector('.view-box .content')
+  const main = article?.closest('main')
   const renderedPage = article?.querySelector('h2[id], h3[id], h4[id]')
   if (renderedPage === currentArticle && location.pathname === currentPath) return
 
@@ -42,13 +46,16 @@ function updateOutline() {
     entries.push(entry)
   }
   list.replaceChildren(...entries)
-  if (entries.length && !panel.isConnected) document.body.append(panel)
-  if (!entries.length) panel.remove()
+  if (entries.length && main) {
+    if (rail.parentElement !== main) main.append(rail)
+  } else {
+    rail.remove()
+  }
 }
 
 const stylesheet = document.createElement('link')
 stylesheet.rel = 'stylesheet'
-stylesheet.href = new URL('./post-outline.css?v=2', import.meta.url)
+stylesheet.href = new URL('./post-outline.css?v=3', import.meta.url)
 stylesheet.addEventListener('load', () => {
   updateOutline()
   new MutationObserver(updateOutline).observe(document.body, { childList: true, subtree: true })
