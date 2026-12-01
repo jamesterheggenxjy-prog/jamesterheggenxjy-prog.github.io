@@ -273,6 +273,6 @@ Linux v6.12 中，`spectre_v2` 的状态可能由多个字段组成。下面列�
 
 [<span class="article-nav-text"><small>上一篇</small><strong>进入内核时怎样切换页表</strong></span>](./microarch-04f-page-table-isolation.md){.article-nav-card .article-nav-prev rel=prev}
 
-[<span class="article-nav-text"><small>下一篇</small><strong>微架构安全学习资料</strong></span>](./microarch-05-sources.md){.article-nav-card .article-nav-next rel=next}
+[<span class="article-nav-text"><small>下一篇</small><strong>怎样判断一项隔离措施是否有效</strong></span>](./microarch-08-conclusion.md){.article-nav-card .article-nav-next rel=next}
 
 </nav>

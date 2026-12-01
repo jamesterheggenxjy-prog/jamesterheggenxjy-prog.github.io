@@ -625,7 +625,7 @@ I2 的旧源变为 P20，新目的仍是 P22。I3 等 P22，P22 又等 I0 写回
 
 <nav class="article-nav" aria-label="系列文章导航">
 
-[<span class="article-nav-text"><small>上一篇</small><strong>处理器怎样用页表和 TLB 翻译地址</strong></span>](./microarch-02a-translation.md){.article-nav-card .article-nav-prev rel=prev}
+[<span class="article-nav-text"><small>上一篇</small><strong>设备怎样用 IOMMU 翻译 DMA 地址</strong></span>](./microarch-02b-iommu.md){.article-nav-card .article-nav-prev rel=prev}
 
 [<span class="article-nav-text"><small>下一篇</small><strong>加载怎样从存储队列拿到数据</strong></span>](./microarch-03d-load-store.md){.article-nav-card .article-nav-next rel=next}
 
