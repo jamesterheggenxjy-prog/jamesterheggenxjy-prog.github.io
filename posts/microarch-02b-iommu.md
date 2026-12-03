@@ -32,7 +32,7 @@ book: microarch-00-intro
 | `ta` | 保存软件分配的 `PSCID`，标识第一阶段地址空间，也用来限定翻译失效的范围。 |
 | `fsc` | 保存第一阶段的分页方案和根页号。题设使用 Sv39。 |
 
-支持多个进程地址空间的设备还可以提供 `process_id`。在启用进程目录表（PDT）的上下文中，先用 `device_id` 查到设备上下文，再按 `process_id` 查进程上下文，由后者提供第一阶段的页表配置。如果设备交给客户机，宿主还可以配置第二阶段。这时第一阶段页表位于客户机物理地址空间，对页表项的读取也经过第二阶段，原理与[CPU 地址翻译篇的虚拟机两阶段例题](./microarch-02a-translation.md#sv39-two-stage)相同。下面的例题保留两套独立的宿主第一阶段页表，便于直接观察设备身份对结果的影响。
+支持多个进程地址空间的设备还可以提供 `process_id`。在启用进程目录表（PDT）的上下文中，先用 `device_id` 查到设备上下文，再按 `process_id` 查进程上下文，由后者提供第一阶段的页表配置。如果设备交给客户机，宿主还可以配置第二阶段。这时第一阶段页表位于客户机物理地址空间，对页表项的读取也经过第二阶段，原理与[虚拟机的两阶段翻译例题](./microarch-02c-guest-translation.md#sv39-two-stage)相同。下面的例题保留两套独立的宿主第一阶段页表，便于直接观察设备身份对结果的影响。
 
 两个设备都请求 IOVA `0x404035e8`，因此 Sv39 得到相同的三个索引 `1、2、3` 和页内偏移 `0x5e8`。每项 PTE 占 8 字节。A 的根表在 `0x81000000`，第一个 PTE 地址便是 `0x81000008`；它指向 `0x81001000`，所以第二个 PTE 在 `0x81001010`，最后查到 `0x81002018`。B 的索引完全相同，根表及后续页表却不同。
 
@@ -284,7 +284,7 @@ ATS confirmed, DMA not drained: hold
 
 <nav class="article-nav" aria-label="系列文章导航">
 
-[<span class="article-nav-text"><small>上一篇</small><strong>处理器怎样用页表和 TLB 翻译地址</strong></span>](./microarch-02a-translation.md){.article-nav-card .article-nav-prev rel=prev}
+[<span class="article-nav-text"><small>上一篇</small><strong>虚拟机怎样做两阶段地址翻译</strong></span>](./microarch-02c-guest-translation.md){.article-nav-card .article-nav-prev rel=prev}
 
 [<span class="article-nav-text"><small>下一篇</small><strong>乱序执行怎样按程序顺序退休</strong></span>](./microarch-03-execution.md){.article-nav-card .article-nav-next rel=next}
 
