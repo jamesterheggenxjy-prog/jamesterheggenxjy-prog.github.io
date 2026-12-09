@@ -104,15 +104,19 @@ static const char *const mm_name[] = {
 static bool transition(struct UserRecord *last_user,
                        struct UserRecord incoming, enum Policy policy)
 {
+    /* A kernel-thread step in this model leaves the previous user record intact. */
     if (incoming.mm == NO_USER_MM)
         return false;
 
+    /* The always-on policy compares address spaces; conditional policy compares the tagged record. */
     bool different_mm = last_user->mm != incoming.mm;
     bool different_record = different_mm || last_user->ibpb != incoming.ibpb;
+    /* Check both the arriving and departing user records for a conditional barrier request. */
     bool barrier = policy == ALWAYS
         ? different_mm
         : different_record && (last_user->ibpb || incoming.ibpb);
 
+    /* Save the latest record even if this transition did not issue a barrier. */
     *last_user = incoming;
     return barrier;
 }
@@ -131,6 +135,7 @@ static void run(enum Policy policy, bool move_b)
            policy == ALWAYS ? "always" : "conditional", steps[2].cpu);
     for (size_t i = 0; i < sizeof steps / sizeof steps[0]; ++i) {
         const struct Step *step = &steps[i];
+        /* A migrated task is compared with the destination CPU’s prior user record. */
         struct UserRecord *record = &last_user[step->cpu];
         struct UserRecord before = *record;
         bool barrier = transition(record, step->incoming, policy);
@@ -180,6 +185,13 @@ D cpu0 gamma/0 -> delta/1 yes
 输出的箭头连接同一个 CPU 上更新前后的用户记录。K 没有用户地址空间，`transition` 在写回记录前返回。B 若留在 CPU 0，仍与 `alpha/1` 比较，条件式策略因此发出屏障。若 B 移到 CPU 1，则与该 CPU 的 `gamma/0` 比较，两侧标志均为 0，条件式策略跳过这次屏障。CPU 0 没有运行 B，仍保留 `alpha/1`。随后 C 在 CPU 0 上运行时即使自己的标志为 0，也会因为上一份记录而触发屏障。复算时先找这一行的 CPU，再取它的旧记录。仅凭全局任务顺序 `A2 → K → B → C → D`，无法知道 C 要比较的是哪一份地址空间。
 
 实际内核先根据已加载的地址空间选择切换路径，再在 `cond_mitigation()` 内比较带标志的记录。代码把这两层合在一起处理教学序列。A2 的输入与旧记录完全相同，覆盖写入这份相同记录和实际同地址空间路径跳过判断，给出的表格结果相同。源代码还会在记录内打包 L1D 刷新标志，条件式比较使用整个记录。例题只变化 IBPB 一位，并固定其他标志。
+
+::: details 练习｜迁移后，为 B 打开间接分支保护
+
+沿用 B 在 CPU 1 的运行。只把 B 的用户保护标志从 0 改成 1，CPU 1 原记录仍为 γ/0，CPU 0 原记录仍为 α/1。分别推导两种策略下 B 的切换结果，以及随后 CPU 0 切到 C 时读到哪份旧记录。
+
+CPU 1 由 γ/0 切到 β/1，记录不同且 B 请求保护，条件式策略现在也发出屏障。常开策略仍因 γ 与 β 不同而发出屏障。到 CPU 0 切换至 C 时，CPU 0 仍拿自己的 α/1 与 γ/0 比较，两种策略都会发出屏障。给 B 加的标志改变了 CPU 1 上的条件式判断，并没有把 B 的记录写到 CPU 0。
+:::
 
 ## 存储地址未定时，SSBD 管哪一步 {#variant-ssbd}
 
@@ -233,7 +245,9 @@ Intel 还说明，支持 FSFP 的处理器会隔离不同预测域和不同逻�
 在自己的 Linux 系统上，运行下列只读命令可查看内核的报告。
 
 ```bash
+# 查看内核报告的间接分支缓解状态。
 cat /sys/devices/system/cpu/vulnerabilities/spectre_v2
+# 查看存储绕过的系统策略；任务级设置需另行核对。
 cat /sys/devices/system/cpu/vulnerabilities/spec_store_bypass
 ```
 
