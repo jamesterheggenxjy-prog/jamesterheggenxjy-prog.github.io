@@ -114,6 +114,7 @@ static unsigned covered_lines(unsigned start, unsigned bytes,
                               unsigned line_bytes)
 {
     /* 本题的字节区间非空，且末地址可用 unsigned 表示。 */
+    /* Use the inclusive final byte so an exactly aligned end does not count another line. */
     unsigned first = start / line_bytes;
     unsigned last = (start + (bytes - 1)) / line_bytes;
     return last - first + 1;
@@ -126,16 +127,19 @@ int main(void)
         0x2080, 0x20c0, 0x2008, 0x2048,
     };
     enum { ACCESS_COUNT = sizeof addresses / sizeof addresses[0] };
+    /* Keep all visited blocks in recency order, even blocks a small cache would evict. */
     unsigned recent[ACCESS_COUNT];
     unsigned misses[4] = {0};
     size_t distinct = 0;
 
     printf("distance:");
     for (size_t i = 0; i < ACCESS_COUNT; ++i) {
+        /* Byte offsets inside the same line share one history entry. */
         unsigned block = addresses[i] / 64;
         size_t rank = 0;
         while (rank < distinct && recent[rank] != block)
             ++rank;
+        /* A found rank counts the distinct blocks used more recently. */
         int first_access = rank == distinct;
 
         if (first_access) {
@@ -144,11 +148,13 @@ int main(void)
         } else {
             printf(" %zu", rank);
         }
+        /* In an exact fully associative LRU cache, only the first capacity entries can hit. */
         for (unsigned capacity = 1; capacity <= 4; ++capacity) {
             if (first_access || rank >= capacity)
                 ++misses[capacity - 1];
         }
 
+        /* Move this block to the front without changing the order of the others. */
         for (size_t j = rank; j > 0; --j)
             recent[j] = recent[j - 1];
         recent[0] = block;
@@ -171,6 +177,13 @@ lines for a 160-byte array: 3 4
 以第 7 次访问为例，查找前的前四项是 D、C、A、B，所以 A 的位置 `rank` 为 2。搬动的只有比 A 更近的 D、C，更新后顺序为 A、D、C、B。B 的位置没有变化。也就是说，代码用同一次搬动同时维护了 A 的新近程度，以及第 8 次访问 B 时需要数的三个不同块。最后一行输出对应下节的线性扫描例题。
 
 这条判据对应全相联、精确 LRU 的题设。遇到组相联缓存，只有竞争同一组的块才会占用这一组的路。若采用其他替换策略或启用预取，实际驻留还会受这些规则改变。[下一节的组内替换例题](./microarch-01b-cache-mapping.md#cache-replacement)会先找出三个地址为什么落入同一组，再判断哪一行被换出。
+
+::: details 练习｜只换掉第 3 次访问
+
+保持 64 字节行长和全相联精确 LRU，只把第 3 次加载从 0x2044 改到 0x2084，其他七次保持原样。容量为两行时，哪些访问命中？
+
+前两次访问留下 B、A，第 3 次改读此前未出现的 C，换出 A。第 4 次再读 A，已经缺失。第 5 次读 C 时，C 仍在 A 之后，所以这次命中。接着 D 换出 A，第 7 次访问 A 便在填充时换出 C，第 8 次访问 B 也未命中。全程只有第 5 次命中，共七次未命中。第 3 次的改变同时影响 A 的复用距离，也把 C 的首次访问从第 5 次提前到了第 3 次。
+:::
 
 ## 一次数组扫描会跨越几行 {#locality-scan}
 
