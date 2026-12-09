@@ -35,6 +35,7 @@ book: microarch-00-intro
 当一个线程暂时没有足够的就绪指令，另一个线程可能利用剩余资源。反过来，两者若同时需要同一资源，也可能互相拖慢。要判断是否存在这种直接的同核争用，先确认拓扑。Linux 的 `core_cpus_list` 文件列出与指定 CPU 同属一个物理核心的逻辑 CPU。例如下列只读命令在本节题设机器上返回 `0,4`。
 
 ```bash
+# 查询 CPU 0 同一物理核心上的逻辑 CPU 编号。
 cat /sys/devices/system/cpu/cpu0/topology/core_cpus_list
 ```
 
@@ -178,10 +179,12 @@ int main(void)
         { "A5", false, false, true,  true,  1 },
         { "A6", false, false, true,  false, 1 }
     };
+    /* In this example a candidate may not increase the target core’s forced-idle occupation. */
     const unsigned target_occupation = 1;
 
     for (unsigned i = 0; i < sizeof waiting / sizeof waiting[0]; ++i) {
         const struct Candidate *p = &waiting[i];
+        /* Skip running or already selected tasks, disallowed CPUs and throttled tasks. */
         if (p->current || p->picked || !p->allowed ||
             p->occupation > target_occupation || p->throttled)
             continue;
@@ -228,6 +231,7 @@ static const Task *local_best(const Queue *queue, bool match, unsigned cookie)
     const Task *best = NULL;
     for (unsigned i = 0; i < queue->count; ++i) {
         const Task *candidate = queue->tasks[i];
+        /* Filter for the winning cookie when choosing the other sibling’s task. */
         if (match && candidate->cookie != cookie)
             continue;
         if (!best || candidate->rank > best->rank)
@@ -240,6 +244,7 @@ static const char *pick_name(const Task *pick, const Queue *queue)
 {
     if (pick)
         return pick->name;
+    /* Distinguish runnable work rejected by the cookie from a truly empty queue. */
     return queue->count ? "forced idle" : "idle";
 }
 
@@ -257,6 +262,7 @@ static unsigned run(bool a1_blocks_early, bool trace)
     unsigned forced_ms = 0;
     for (unsigned i = 0; i < sizeof windows / sizeof windows[0]; ++i) {
         const Window *w = &windows[i];
+        /* Compare the best runnable task from each logical CPU before locking in a cookie. */
         const Task *winner = NULL;
         for (unsigned cpu = 0; cpu < SIBLINGS; ++cpu) {
             const Task *p = local_best(&w->queues[cpu], false, 0);
@@ -267,10 +273,12 @@ static unsigned run(bool a1_blocks_early, bool trace)
         const Task *picks[SIBLINGS] = {0};
         if (winner) {
             for (unsigned cpu = 0; cpu < SIBLINGS; ++cpu)
+                /* After selecting a cookie, find the best compatible candidate on each sibling. */
                 picks[cpu] = local_best(&w->queues[cpu], true, winner->cookie);
         }
         for (unsigned cpu = 0; cpu < SIBLINGS; ++cpu) {
             if (!picks[cpu] && w->queues[cpu].count)
+                /* Accumulate time separately for each forced-idle sibling. */
                 forced_ms += w->end - w->begin;
         }
 
@@ -285,12 +293,14 @@ static unsigned run(bool a1_blocks_early, bool trace)
 static bool reuse(const Task *saved, unsigned task_seq, unsigned pick_seq,
                   unsigned sched_seq)
 {
+    /* Reuse only a current selection that this sibling has not consumed yet. */
     return saved && task_seq == pick_seq && pick_seq != sched_seq;
 }
 
 static unsigned charge_per_task_us(unsigned interval_us, unsigned forced,
                                    unsigned running)
 {
+    /* Spread the summed forced-idle time across the running tasks in this example. */
     return interval_us * forced / running;
 }
 
@@ -322,6 +332,13 @@ SMT4, charge per selected task: 1500 us
 ~~~
 
 `local_best` 在每条队列里先按给定排名找本地首选，再按全核心首选任务的 cookie 做筛选。第 2 行的 CPU 4 和第 4 行的 CPU 0 都未执行普通任务，但只有 CPU 4 的队列里有未获运行资格的 B0。`A1 blocks early` 对应篇末练习，只把第一段的 A1 移出队列。
+
+::: details 练习｜空出的还是一个逻辑 CPU，为什么计数归零
+
+只改 2–5 ms 这段的输入。令 CPU 0 上的 A0 也阻塞，CPU 0 的队列为空；CPU 4 的 B0 保持可运行。其他区间不变。哪一侧运行，哪一侧空闲？这一段计入多少强制空闲时间？
+
+全核只有 B0 可选，所以本段采用 B0 的 cookie，CPU 4 运行 B0。CPU 0 没有任何可运行任务，属于普通空闲，强制空闲时间为 0。原来的 2–5 ms 段，CPU 4 明明有 B0，却因选中了 A0 所属的 cookie 而不能运行，所以记 3 个逻辑 CPU·ms。两段都只使用了一半的逻辑 CPU 数，调度记录归因却不同。
+:::
 
 ## 强制空闲时间记到哪个任务上 {#core-forceidle-accounting}
 

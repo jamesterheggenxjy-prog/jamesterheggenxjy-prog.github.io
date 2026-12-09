@@ -129,14 +129,17 @@ static uint64_t cr3_operand(View target, bool retain)
 {
     const uint64_t kernel_root = UINT64_C(0x234000);
     const unsigned kernel_pcid = 3;
+    /* Select the adjacent user root by setting bit 12 in this aligned pair. */
     uint64_t root = kernel_root | (target == USER ? UINT64_C(0x1000) : 0);
     unsigned pcid = kernel_pcid | (target == USER ? 0x800u : 0);
+    /* Bit 63 is a write operand control, not a retained CR3 state bit. */
     uint64_t retain_bit = retain ? UINT64_C(1) << 63 : 0;
     return root | pcid | retain_bit;
 }
 
 static void switch_root(State *s, View view)
 {
+    /* Consume the deferred invalidation when switching back to the user view. */
     bool retain = view == KERNEL || !s->user_flush;
     printf("write %s CR3: 0x%016" PRIx64 "\n",
            view == USER ? "user" : "kernel", cr3_operand(view, retain));
@@ -151,6 +154,7 @@ static void access(State *s, const char *label, Page page, bool at_cpl3, bool fe
 {
     Entry entry;
     switch (page) {
+    /* The user and kernel roots refer to the same user data page, with different execute permissions here. */
     case U: entry = (Entry){s->shared_u, true, s->view == USER}; break;
     case E: entry = (Entry){0x300000, false, true}; break;
     case K: entry = (Entry){s->view == KERNEL ? 0x310000u : 0, false, false}; break;
@@ -159,7 +163,9 @@ static void access(State *s, const char *label, Page page, bool at_cpl3, bool fe
 
     const char *source = "mapped";
     if (page == U) {
+        /* Model the two PCIDs with separate cached copies of U’s translation. */
         Entry *cached = &s->cached_u[s->view];
+        /* The cached frame stays in use until its translation is invalidated. */
         if (cached->frame) {
             entry = *cached;
             source = "TLB hit";
@@ -174,6 +180,7 @@ static void access(State *s, const char *label, Page page, bool at_cpl3, bool fe
         puts("unmapped");
         return;
     }
+    /* After mapping lookup, test privilege and execute permission separately. */
     if ((at_cpl3 && !entry.user_allowed) || (fetch && !entry.executable)) {
         puts("permission");
         return;
@@ -198,6 +205,7 @@ int main(void)
     access(&s, "user U after syscall", U, true, true);
 
     switch_root(&s, KERNEL);
+    /* Both roots will see the new PTE on a walk; cached translations still need invalidation. */
     s.shared_u = 0x121000;
     s.cached_u[KERNEL] = (Entry){0};
     s.user_flush = true;
@@ -238,6 +246,13 @@ user fetches new U: walk 0x121000
 
 第一行在内核中已经完成了用户 PCID 的定向失效，返回操作数仍可带第 63 位。第二行把失效留到切换 CR3 时做，返回操作数的第 63 位为 0。两条路径都必须让 U 的旧页号失效。V 的页号始终相同，只有取页号时走 TLB 还是页表的区别。对应到性能记录，第二行可以多一次翻译未命中，单凭这个额外事件不能断定 V 的映射也被改过。
 
+
+::: details 练习｜如果漏记了用户 PCID 的待失效标志
+
+把程序最后一次页框更新保留，也照常清除内核视图缓存的 U，只假设遗漏了用户 PCID 的待失效标志。再次返回用户视图时，CR3 写入操作数是什么？这个教学模型的下一次取指会从哪一页取数？
+
+没有待处理标志时，模型置位第 63 位，写入 0x8000000000235803，保留用户 PCID 的旧翻译。接下来读 U 命中原来的 0x120000。页表已经指向 0x121000，因此这是错误的同步顺序。正常路径会使用户侧记录失效，让返回后的取指重新查表。这里用两个结果核对页表更新和 TLB 失效各自改变了什么。
+:::
 
 ## 页表隔离改变了哪一步 {#pti-boundary}
 
