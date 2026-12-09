@@ -151,9 +151,20 @@ C0 看到的是 A1 和 B0，两种差值分别为 `0x3f80` 和 `0x2000`，都不
 
 第 2 和第 5 拍都会导致等待，但发生在不同的路径。第 2 拍尚未握手，`in_flight` 一直是 0。第 5 拍是缓存对第 3 拍已接收的请求作出延迟拒绝，包装器清除 `in_flight`，凭保留的 P 发起下一次尝试。Q 第 12 拍被取消的条件也不同。无 `nack` 让它出队，`s2_kill` 让缓存停止处理这次尝试。
 
+复算时，把拍首的队列状态、缓存入口的握手和 `s2` 的结果分开写。框图里靠近步长器的 `ready` 由空槽决定。缓存入口的 `ready` 由数据缓存给出。队列什么时候出队，由两拍后反馈的 `nack` 决定。以 P 为例，逐拍可以这样核对。
+
+| 拍 | 缓存入口的预取 `valid / ready` | 本拍对应的反馈 | 留给下一拍的槽和 `in_flight` |
+| ---: | --- | --- | --- |
+| 2 | 1 / 0 | 没有新的入口握手，也没有旧尝试到达 `s2` | P，0 |
+| 3 | 1 / 1 | 本拍的入口握手将在第 5 拍到达 `s2` | P，1 |
+| 5 | 0 / 1 | 第 3 拍的尝试被拒绝 | P，0 |
+| 8 | 0 / 1 | 第 6 拍的尝试无 `nack` | 空，0 |
+
+第 8 拍入口已经就绪，但 P 到了检查阶段，Q 也尚未进入队列。若只记一个“就绪”信号，很容易误算为 Q 可以在这拍直接进入缓存。实际要等第 9 拍写入槽，再由下一拍的缓存入口接收。
+
 ### P 重试时，核心恰好又有请求 {#rtl-retry-priority}
 
-只把第 6 拍的核心请求改成有效，缓存入口当拍仍就绪。这一拍，入口给核心，预取队列仍是 P，`in_flight` 仍为 0。Q 已经有效，但只有一个槽，不能在这里取代 P。到第 7 拍核心不再请求，P 才重新握手。包装器在第 9 拍检查结果并释放槽位，第 10 拍才可接受 Q。
+只把第 6 拍的核心请求改成有效，缓存入口当拍仍就绪，核心提出的是普通加载。这一拍，入口给核心，预取队列仍是 P，`in_flight` 仍为 0。Q 已经有效，但只有一个槽，不能在这里取代 P。到第 7 拍核心不再请求，P 才重新握手。包装器在第 9 拍检查结果并释放槽位，第 10 拍才可接受 Q。
 
 | 事件 | 主例 | 第 6 拍让给核心 |
 | --- | ---: | ---: |
@@ -187,35 +198,42 @@ static void event(int cycle, const char *name, unsigned address)
 
 static void replay(int nack_cycle, int extra_core_cycle)
 {
+    // Start with an empty slot and no outstanding cache attempt.
     Slot slot = {0};
     int reply_cycle = -1;
     bool q_pending = true;
 
     for (int cycle = 0; cycle <= 13; ++cycle) {
+        // A core request owns the cache input, even while the prefetch slot is full.
         bool core_valid = cycle <= 1 || cycle == extra_core_cycle;
         bool cache_ready = cycle != 2;
         bool p_valid = cycle == 0;
         bool q_valid = cycle >= 5 && q_pending;
+        // Decide handshakes from the slot at the start of the cycle.
         bool enqueue = !slot.valid && (p_valid || q_valid);
         bool fire = slot.valid && reply_cycle < 0 && !core_valid && cache_ready;
         bool at_s2 = cycle == reply_cycle;
 
         if (fire) {
             event(cycle, "cache-fire", slot.address & ~63u);
+            // Count the two stages from acceptance, not from the first assertion of valid.
             reply_cycle = cycle + 2;
         }
 
         if (at_s2) {
             bool nack = cycle == nack_cycle;
+            // Q stands in for an address whose downstream manager rejects prefetches.
             bool kill = slot.address == 0x1308u;
             const char *outcome = kill ? "kill-and-pop" : "pop";
             if (nack)
                 outcome = kill ? "kill-and-retain" : "retain";
             event(cycle, outcome, slot.address);
+            // Nack keeps the original slot contents. Kill only affects the current attempt.
             slot.valid = nack;
             reply_cycle = -1;
         }
 
+        // A slot popped above was still full when enqueue was computed.
         if (enqueue) {
             slot = (Slot){true, p_valid ? 0x1288u : 0x1308u};
             event(cycle, "enqueue", slot.address);
@@ -231,6 +249,8 @@ int main(void)
     replay(5, -1);
     puts("core takes cycle 6");
     replay(5, 6);
+    puts("first attempt accepted");
+    replay(-1, -1);
 }
 ~~~
 
@@ -253,6 +273,13 @@ core takes cycle 6
 10  enqueue          0x1308
 11  cache-fire       0x1300
 13  kill-and-pop     0x1308
+first attempt accepted
+ 0  enqueue          0x1288
+ 3  cache-fire       0x1280
+ 5  pop              0x1288
+ 6  enqueue          0x1308
+ 7  cache-fire       0x1300
+ 9  kill-and-pop     0x1308
 ~~~
 
 对照第 3 拍的 `cache-fire` 与第 5 拍的 `retain`。前者记录交给缓存的块首址，后者记录留在队列里的原始候选地址。对于读取模拟波形或计数器的人，这两行对应两类事件。用端口接受次数统计，本例 P 被接受两次。用候选入队次数统计，P 只入队一次。至于下级取行和 L1 填充，程序没有给定这些事件，表里也推不出它们的次数。
