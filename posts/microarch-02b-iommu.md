@@ -78,6 +78,7 @@ static uint64_t read_pte(uint64_t address)
 
 static void translate(unsigned device, bool write)
 {
+    /* The device ID chooses a context and hence the root before any IOVA index is used. */
     static const uint64_t roots[128] = {
         [0x12] = 0x81000000, [0x23] = 0x82000000,
     };
@@ -87,6 +88,7 @@ static void translate(unsigned device, bool write)
            write ? "write" : "read", UINT64_C(0x80000000) + device * 32);
 
     for (int level = 2; level >= 0; --level) {
+        /* The same IOVA produces the same indices for both devices. */
         const uint64_t index = (iova >> (12 + 9 * level)) & 0x1ff;
         const uint64_t pte = read_pte(table + index * 8);
         if (!(pte & V) || ((pte & W) && !(pte & R))) abort();
@@ -94,7 +96,8 @@ static void translate(unsigned device, bool write)
         const uint64_t page = (pte >> 10) << 12;
         if (pte & (R | X)) {
             if (level != 0) abort();
-            const unsigned required = U | A | (write ? W | D : R);
+            /* Hold all other permission conditions fixed and check the bits for this access type. */
+        const unsigned required = U | A | (write ? W | D : R);
             if ((pte & required) == required) {
                 printf(" -> SPA=0x%08" PRIx64 "\n", page | (iova & 0xfff));
             } else {
@@ -102,6 +105,7 @@ static void translate(unsigned device, bool write)
             }
             return;
         }
+        /* A non-leaf supplies a new table base, not the buffer address. */
         table = page;
     }
     abort();
@@ -123,6 +127,13 @@ dev=12 write DC=0x80000240 PTE: 0x81000008 0x81001010 0x81002018 -> permission d
 dev=23 read DC=0x80000460 PTE: 0x82000008 0x82001010 0x82002018 -> SPA=0x405675e8
 dev=23 write DC=0x80000460 PTE: 0x82000008 0x82001010 0x82002018 -> SPA=0x405675e8
 ```
+
+::: details 练习｜驱动将 A 的缓冲区改为可写
+
+只修改 A 的叶子，使缓冲区可写，并预置 D 位。B 的上下文与两边的根表保持原样。假定已经完成需要的翻译同步，重新跑 A 的 DMA 写，依次计算它会读哪些表项、把数据写到哪里。
+
+设备目录槽、三级 PTE 地址和叶子的物理页号都没有变化。A 仍读到 0x81002018，只是该项的低位从 0x53 变成 0xd7。W、D 位与原有 V、R、U、A 位一起满足本例的写入检查。把 IOVA 的页内偏移 0x5e8 拼到物理页 0x40123000，得到写入地址 0x401235e8。B 的访问仍由另一套页表决定。
+:::
 
 ## 一条 DMA 写被拒绝，故障记录里能查到什么 {#iommu-fault-queue}
 
@@ -167,11 +178,13 @@ int main(void)
         [0] = 0x0f, [4] = 0x0c, [5] = 0x12,
         [16] = 0xe8, [17] = 0x35, [18] = 0x40, [19] = 0x40
     };
+    /* Decode the first eight bytes before extracting the bit fields. */
     const uint64_t header = read_le64(record);
     unsigned cause = (unsigned)(header & 0xfffu);
     unsigned pv = (unsigned)((header >> 32) & 1u);
     unsigned ttyp = (unsigned)((header >> 34) & 0x3fu);
     unsigned did = (unsigned)(header >> 40);
+    /* The IOVA field starts at byte 16, separately from the descriptor header. */
     printf("DID=0x%x CAUSE=%u TTYP=%u PV=%u IOVA=0x%" PRIx64 "\n",
            did, cause, ttyp, pv, read_le64(record + 16));
     return 0;
@@ -237,6 +250,7 @@ enum AtsResult { PENDING, CONFIRMED, TIMED_OUT };
 static bool can_reuse(bool ioatc_invalidated, enum AtsResult devatc,
                       bool dma_finished)
 {
+    /* Page reuse requires both translation caches to be clear and old DMA to have drained. */
     return ioatc_invalidated && devatc == CONFIRMED && dma_finished;
 }
 

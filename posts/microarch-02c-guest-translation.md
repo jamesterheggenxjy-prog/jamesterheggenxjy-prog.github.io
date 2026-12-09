@@ -29,6 +29,8 @@ Sv39x4 的名字里的 `x4` 指根表有四倍的表项。原 Sv39 的最高索�
 
 令 G 阶段把本例用到的四个 4 KiB 页分别映到对应的 `GPA + 0x40000000`。所有用到的叶子都已设置 A 位，并允许本题的加载。第一次 VS 查表需要读 GPA `0x90008`。它的 G 索引是 0、0、`0x90`，页内偏移为 8。因此 G 阶段依次读 `0x80000000`、`0x80004000`、`0x80005000 + 0x90 × 8 = 0x80005480`。最后一项给出物理页号 `0x40090`，取得 SPA `0x40090008`。直到这时，才能从该位置读回 VS 根表项中的 `0x25001`。
 
+读完根表项之后，第一个 G 翻译的工作就结束了。右移 10 位提取 VS 根表项的页号，0x25001 得到 0x94。这个页号属于客户机，所以第二次 VS 查表从 GPA 0x94000 加 16，得到 GPA 0x94010。再把它交给 G 阶段，得到 SPA 0x40094010，才能读出 VS 中间表项。如此交替，直到第三项给出客户机数据页。把 G 阶段的返回地址当作下一张客户机页表的基址，会在这里走错地址空间。
+
 | 为什么需要这次 G 翻译 | 要翻译的 GPA | G 阶段最后读的 PTE 地址 | 得到的 SPA |
 | --- | --- | --- | --- |
 | 取 VS 根表项 | `0x90008` | `0x80005480` | `0x40090008` |
@@ -82,7 +84,7 @@ G 阶段也检查叶子 PTE 的读写执行权限，而且检查 U 位时，一�
 
 ## 用 C 逐笔数出两阶段的表项读取 {#sv39-two-stage-model}
 
-下面的 C11 模型把两套页表都放在同一份以 SPA 寻址的表项数组里。`translate_g` 从 `hgatp` 指定的根表向下走，读取 G 阶段表项。`load_guest` 从 `vsatp` 指定的客户机根表开始，每次先算出表项的 GPA，再调用 `translate_g`，最后按它返回的 SPA 读取 VS 表项。读完 VS 叶子，程序用同一个函数翻译目标数据的 GPA。两类读取分别计数。模型只处理题设中的已对齐四字节加载、已设置的 A 位和合法的上级指针，省略翻译缓存和未用到的权限组合。
+下面的 C11 模型把两套页表都放在同一份以 SPA 寻址的表项数组里。`translate_g` 从 `hgatp` 指定的根表向下走，读取 G 阶段表项。`load_guest` 从 `vsatp` 指定的客户机根表开始，每次先算出表项的 GPA，再调用 `translate_g`，最后按它返回的 SPA 读取 VS 表项。读完 VS 叶子，程序用同一个函数翻译目标数据的 GPA。两类读取分别计数。模型只处理题设中的已对齐四字节加载、已设置的 A 位和合法的上级指针。VS 叶子按客户机用户态的数据读取判断；表中的 G 叶子也允许用户级读。程序省略翻译缓存和未用到的权限组合。
 
 保存为 `guest_walk.c`，用 `gcc -std=c11 -O2 -Wall -Wextra guest_walk.c -o guest_walk` 编译运行。
 
@@ -99,6 +101,7 @@ struct Entry {
     uint64_t address, pte;
 };
 
+/* Store both stages’ PTEs at their actual addresses in supervisor physical memory. */
 static const struct Entry table[] = {
     {0x80000000, PTE(0x80004, V)},
     {0x80004000, PTE(0x80005, V)},
@@ -130,10 +133,13 @@ static uint64_t translate_g(struct Walk *walk, uint64_t gpa)
     uint64_t base = 0x80000000;
     for (int level = 2; level >= 0; --level) {
         unsigned shift = 12 + 9 * level;
+        /* Only the Sv39x4 root takes an 11-bit index. The two lower levels take nine bits. */
         unsigned mask = level == 2 ? 0x7ff : 0x1ff;
         uint64_t address = base + ((gpa >> shift) & mask) * 8;
         uint64_t pte = read_pte(address);
+        /* Count even the PTE read that discovers a denied mapping. */
         ++walk->g_reads;
+        /* Replace the middle pointer with a 2 MiB leaf in the alternate run. */
         if (walk->big_g_page && address == 0x80004000)
             pte = PTE(0x40000, READABLE);
         if (!(pte & V))
@@ -142,8 +148,10 @@ static uint64_t translate_g(struct Walk *walk, uint64_t gpa)
         if (pte & R) {
             if (!walk->big_g_page && (gpa >> 12) == walk->deny_g_ppn)
                 pte &= ~(uint64_t)U;
+            /* Here G-stage checks U even when the access is an implicit VS PTE read. */
             if ((pte & READABLE) != READABLE)
                 break;
+            /* The leaf level sets the offset width: 12 bits for 4 KiB, 21 bits for 2 MiB. */
             return base | (gpa & ((UINT64_C(1) << shift) - 1));
         }
     }
@@ -157,14 +165,17 @@ static uint64_t load_guest(struct Walk *walk, uint64_t va)
     for (int level = 2; level >= 0; --level) {
         unsigned shift = 12 + 9 * level;
         uint64_t gpa = base + ((va >> shift) & 0x1ff) * 8;
+        /* Translate the address of this VS PTE before reading its bytes. */
         uint64_t spa = translate_g(walk, gpa);
         if (spa == 0)
             return 0;
+        /* A rejected G-stage translation never reaches the corresponding VS read. */
         ++walk->vs_reads;
         uint64_t pte = read_pte(spa);
         if (!(pte & V))
             return 0;
         base = (pte >> 10) << 12;
+        /* The final VS result is the data GPA; it still needs its own G translation. */
         if (level == 0 && (pte & READABLE) == READABLE)
             return translate_g(walk, base | (va & 0xfff));
     }
