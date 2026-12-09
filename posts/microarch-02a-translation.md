@@ -67,6 +67,13 @@ MMU 内部的 **TLB**（Translation Lookaside Buffer，翻译后备缓冲）保�
 
 `0x98018` 是**存放叶子项的地址**。从此处读到 `0x48c53`，右移 10 位得到 `0x123`，低位 `0x53` 表示 V、R、U、A 均置位。页起点 `0x123000` 加上偏移 `0x5e8`，得到数据的物理地址 **`0x1235e8`**。若行长为 64 字节，[数据缓存](./microarch-01b-cache-mapping.md#cache-lookup)要找到的行起点是 `0x1235c0`，再读偏移 `0x28` 至 `0x2b`。题设给该位置的四字节为 `25 00 00 00`，加载得到 37。
 
+::: details 练习｜让加载改读相邻的虚拟页
+
+保留根表和中间表，把加载地址从 0x404035e8 改为 0x404045e8。假定 TLB 为空，末级第 4 项是合法的用户可读叶子，已置 A 位，物理页号为 0x565。沿用第一章 64 字节行、64 组的数据缓存。哪一级开始读到不同的表项？最后取哪条缓存行，它落在哪一组？
+
+三个索引变为 1、2、4，页内偏移仍是 0x5e8。前两级仍然读 0x90008 和 0x94010，末级改读 0x98000 + 4 × 8 = 0x98020。取出物理页号后，最终取数地址为 0x565000 + 0x5e8 = 0x5655e8。清除低 6 位得到行首址 0x5655c0，再用其块号对 64 取余得到组号 0x17。偏移 0x28 至 0x2b 是这条行中实际读取的四个字节。
+:::
+
 ## 哪些条件会使同一地址报错 {#sv39-permissions}
 
 用同一个叶子试三种变化。第一种把加载改为存储，W 为 0，会产生 Store/AMO page fault。第二种只把 U 清零，U 模式的加载也会产生页错误，即使物理页号和值都没改。第三种保留页权限，却遇到物理内存保护（PMP）或物理地址区域属性（PMA）的拒绝，可能得到访问错误。读异常记录时，要分清是虚拟地址翻译的权限，还是物理访问本身不允许。若程序在一个可读页中只分配了长度较小的数组，页的 R、U 位仍覆盖整页，具体数组边界需要由程序处理。
@@ -162,6 +169,7 @@ static void check_read(unsigned addr, unsigned width)
         { 0x1235ec, 0x1235f0, true },
         { 0x1235e0, 0x123600, true }
     };
+    /* Use a half-open interval so adjacent ranges do not overlap at the boundary. */
     unsigned end = addr + width;
 
     for (unsigned i = 0; i < sizeof regions / sizeof regions[0]; ++i) {
@@ -169,6 +177,7 @@ static void check_read(unsigned addr, unsigned width)
         if (addr >= entry->hi || end <= entry->lo)
             continue;
 
+        /* The first overlapping PMP entry must cover the entire access. */
         bool covered = entry->lo <= addr && end <= entry->hi;
         printf("0x%x + %u: entry %u, %s\n", addr, width, i,
                covered && entry->readable ? "allow" : "deny");
@@ -276,7 +285,9 @@ A、D 分别表示已访问和已写。主例 A 已置位，读操作无需修�
 static bool try_set_accessed(_Atomic(uint64_t) *entry, uint64_t checked)
 {
     const uint64_t accessed = UINT64_C(1) << 6;
+    /* Set A on the PTE that was checked, keeping all the other fields. */
     uint64_t desired = checked | accessed;
+    /* Retry if any field changed after the initial read. */
     return atomic_compare_exchange_strong(entry, &checked, desired);
 }
 
@@ -285,6 +296,7 @@ int main(void)
     _Atomic(uint64_t) leaf = UINT64_C(0x48c13);
     uint64_t checked = atomic_load(&leaf);
 
+    /* Model the kernel replacing the PTE before the walker’s update. */
     atomic_store(&leaf, UINT64_C(0x115813));
     bool updated = try_set_accessed(&leaf, checked);
     printf("first update: %s, PTE=0x%" PRIx64 "\n",
@@ -558,6 +570,7 @@ static uint64_t *pte_at(uint64_t physical_address)
 
 static bool covers(TlbEntry entry, unsigned asid, uint64_t va)
 {
+    /* Match the cached page prefix at this entry’s page size within its ASID. */
     return entry.valid && entry.asid == asid && (va >> entry.shift) == entry.prefix;
 }
 
@@ -581,8 +594,10 @@ static const char *walk(AddressSpace space, uint64_t va, TlbEntry *leaf,
                         uint64_t visited[3], unsigned *count)
 {
     uint64_t table = space.root;
+    /* The walk starts at the root and can stop at any valid leaf. */
     for (int level = 2; level >= 0; --level) {
         unsigned shift = 12 + 9 * (unsigned)level;
+        /* Each nine-bit index selects one eight-byte PTE in the current table. */
         uint64_t address = table + ((va >> shift) & 0x1ff) * 8;
         visited[(*count)++] = address;
 
@@ -593,8 +608,10 @@ static const char *walk(AddressSpace space, uint64_t va, TlbEntry *leaf,
         if (pte & PTE_G)
             return "global mapping outside the model";
 
+        /* Use the PPN as the next table base or the physical page base at a leaf. */
         table = (pte >> 10) << 12;
         if (pte & (PTE_R | PTE_X)) {
+            /* A superpage leaf must leave the full page offset clear in its physical base. */
             if (table & ((UINT64_C(1) << shift) - 1))
                 return "misaligned superpage";
             *leaf = (TlbEntry){true, space.asid, shift, va >> shift, pte};
@@ -645,6 +662,7 @@ static void load_word(Hart *hart, unsigned id, AddressSpace space, uint64_t va)
 
     uint64_t visited[3];
     unsigned count = 0;
+    /* A TLB hit supplies a cached PTE. Permission and A-bit checks still follow. */
     const char *fault = entry.valid ? NULL : walk(space, va, &entry, visited, &count);
     if (!fault && (entry.pte & (PTE_R | PTE_U)) != (PTE_R | PTE_U))
         fault = "U read permission";
@@ -657,6 +675,7 @@ static void load_word(Hart *hart, unsigned id, AddressSpace space, uint64_t va)
 
     if (count != 0)
         *slot = entry;
+    /* The leaf level determines how many low virtual-address bits survive translation. */
     uint64_t offset = va & ((UINT64_C(1) << entry.shift) - 1);
     uint64_t pa = ((entry.pte >> 10) << 12) | offset;
     printf("%s pa=0x%" PRIx64 " value=%d", count ? "walk" : "hit", pa, word_at(pa));
@@ -677,6 +696,7 @@ int main(void)
     load_word(&h1, 1, a, VA);
     load_word(&h0, 0, b, VA);
 
+    /* Update memory, then invalidate only hart 0 to expose the remote stale entry. */
     *target = (0x567u << 10) | USER_READ;
     invalidate_leaf(&h0, a.asid, VA);
     load_word(&h0, 0, a, VA);
@@ -693,6 +713,7 @@ int main(void)
     puts("reuse ASID 7 with a different root");
     Hart local = {0};
     *target = (UINT64_C(0x123) << 10) | USER_READ;
+    /* Reusing the ASID can hit a translation that was cached under the previous root. */
     const AddressSpace recycled = {a.asid, b.root};
     load_word(&local, 0, a, VA);
     load_word(&local, 0, b, VA);
@@ -731,6 +752,7 @@ int main(void)
     load_word(&h0, 0, a, VA);
     load_word(&h1, 1, a, neighbor);
 
+    /* Remove the old pointer before invalidating cached translations below it. */
     *middle = 0;
     invalidate_asid(&h0, a.asid);
     invalidate_asid(&h1, a.asid);
@@ -834,6 +856,7 @@ static const char *check_store(struct Mapping *mapping, unsigned cpu)
 {
     struct Entry *entry = &mapping->tlb[cpu];
     if (!entry->valid) {
+        /* Only a TLB miss fetches the current write permission from the PTE. */
         entry->writable = mapping->pte_writable;
         entry->valid = true;
     }
@@ -844,6 +867,7 @@ int main(void)
 {
     struct Mapping mapping = { true, { { true, true }, { true, true } } };
 
+    /* The cached permissions on both CPUs still allow writes until invalidated. */
     mapping.pte_writable = false;
     mapping.tlb[0].valid = false;
     printf("CPU 0 after local invalidate: %s\n", check_store(&mapping, 0));
@@ -905,10 +929,12 @@ static void handle(struct Local *cpu, unsigned request, unsigned latest,
 {
     const char *action = "skip";
     if (request > cpu->generation && latest > cpu->generation) {
+        /* A single-page invalidation is sufficient only when no earlier or later update was missed. */
         if (request == cpu->generation + 1 && request == latest) {
             cpu->stale &= ~changed_page;
             action = changed_page == U ? "invalidate U" : "invalidate V";
         } else {
+            /* Fall back to invalidating the context when a generation was skipped. */
             cpu->stale = 0;
             action = "invalidate context";
         }
@@ -999,10 +1025,12 @@ static const uint64_t PTE_XD = UINT64_C(1) << 63;
 
 static bool allows(uint64_t pte, uint32_t pkru, enum Access access)
 {
+    /* Instruction fetch checks execute permission and does not consult PKRU. */
     if (access == FETCH) return !(pte & PTE_XD);
     if (access == STORE && !(pte & PTE_WRITE)) return false;
 
     const unsigned key = (pte >> 59) & 15;
+    /* Each key selects one access-disable bit and one write-disable bit. */
     const unsigned rights = (pkru >> (2 * key)) & 3;
     const unsigned disabled = access == STORE ? 3 : 1;
     return (rights & disabled) == 0;
