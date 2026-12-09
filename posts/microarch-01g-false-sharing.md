@@ -99,6 +99,7 @@ book: microarch-00-intro
 下面的 C11 程序用 `_Alignas` 控制对象和字段的最低对齐，再用 `offsetof` 取得编译器实际采用的字段偏移。三次 `simulate` 读取相同长度的写序列。程序没有创建线程，存储顺序由数组直接给出，这样可以重放表格中的六步。保存为 `sharing_layout.c` 后，可用 GCC 编译。
 
 ```bash
+# 编译布局及权限交接模型，便于复算下面的输出。
 gcc -std=c11 -O2 -Wall -Wextra sharing_layout.c -o sharing_layout
 ```
 
@@ -147,13 +148,16 @@ static struct Result simulate(size_t second_offset,
                               const int *order, size_t count)
 {
     const size_t offsets[] = {0, second_offset};
+    /* A negative owner means no core holds write permission yet. */
     int owner[2] = {-1, -1};
     struct Result result = {0, 0};
     for (size_t i = 0; i < count; ++i) {
         int core = order[i];
+        /* Use the line index, so distinct fields can update the same owner. */
         size_t line = offsets[core] / LINE_BYTES;
         if (owner[line] != core) {
             ++result.acquisitions;
+            /* Count a handoff only when write permission changes from one core to the other. */
             if (owner[line] != -1) {
                 ++result.handoffs;
             }
@@ -181,6 +185,7 @@ int main(void)
     print_case("same/alternating", simulate(same, alternating, 6));
     print_case("split/alternating", simulate(split, alternating, 6));
     print_case("same/grouped", simulate(same, grouped, 6));
+    /* Compare the two counter addresses on opposite sides of each worker boundary. */
     const size_t boundaries[] = {4, 8};
     for (size_t i = 0; i < sizeof boundaries / sizeof boundaries[0]; ++i) {
         size_t right = boundaries[i] * sizeof(struct Record);
@@ -205,6 +210,7 @@ int main(void)
     }
     printf("record strides: %zu %zu\n", sizeof compact[0], sizeof padded[0]);
     for (size_t i = 0; i < 4; ++i) {
+        /* Subtract the array base before comparing line indices. */
         size_t compact_offset = (uintptr_t)&compact[i].counter - (uintptr_t)compact;
         size_t padded_offset = (uintptr_t)&padded[i].counter - (uintptr_t)padded;
         printf("worker %zu: lines %zu %zu\n", i,
@@ -237,6 +243,13 @@ worker 3: lines 1 3
 上面是 GCC 15.2.0 的 x86-64 Windows 输出。`owner` 的初值 `-1` 表示行还没有可写的私有副本。第一个访问这条行的核计一次取得，从另一核接过时再计一次交接。地址布局产生的空间代价也在输出中。相邻对象本身对齐到 64 字节，两个字段只用 16 字节，结构总占 64 字节。分行对象的第二个字段从第 64 字节开始，结构总占 128 字节。若系统行长与例题不同，应重新计算布局。
 
 `split at` 两行复算[数组的分工边界](#sharing-array-boundary)。`worker` 四行则比较同样从缓存行边界开始的两份数组，每列的行号相对于该数组的第一行。普通数组的对齐来自对象声明，动态数组的对齐来自分配函数。两列从第 1 个下标开始不同，原因是每个元素实际占用的字节数不同。
+
+::: details 练习｜两次连写后再交接
+
+两个字段仍在同一条行，开始没有核心持有写权限。把六次写入的核心编号改为 0、0、1、1、0、1。分别计算取得写权限和核间交接的次数。然后把第二个字段移到下一条行，其余不变。
+
+同行时，第 1 次写入为核心 0 首次取得权限。第 2 次沿用该权限。第 3、5、6 次分别把权限交给 1、0、1，第 4 次仍由核心 1 写。因此取得权限 4 次，其中交接 3 次。分行时，各核只在第一次写各自的行时取得权限，合计 2 次，交接 0 次。即使字段地址和写入总数都一样，同行的交接次数也会随着写入顺序改变。
+:::
 
 ## 只读字段也会被迫重新加载 {#sharing-read-write}
 
@@ -292,8 +305,10 @@ Linux 内核文档用同一个对象里的引用计数和名称说明另一类�
 保存下列代码为 `sharing_threads.c`。在 Windows PowerShell 中使用 MinGW-w64 的 GCC 和 GNU objdump。
 
 ~~~powershell
+# 构建并实测两种布局。
 gcc -std=c11 -O2 -g -Wall -Wextra sharing_threads.c -o sharing_threads.exe
 .\sharing_threads.exe
+# 查看循环是否每轮都读写计数器。
 objdump -d -Mintel --disassemble=update_counter .\sharing_threads.exe
 ~~~
 
@@ -338,6 +353,7 @@ static void choose_cpus(DWORD_PTR masks[2])
     size_t count = bytes / sizeof *topology;
     unsigned found = 0;
     for (size_t i = 0; i < count && found < 2; ++i) {
+        /* Choose only logical CPUs available to this process, one per physical core. */
         DWORD_PTR eligible = topology[i].ProcessorMask & allowed;
         if (topology[i].Relationship == RelationProcessorCore && eligible)
             masks[found++] = eligible & (~eligible + 1);
@@ -356,6 +372,7 @@ static void choose_cpus(DWORD_PTR masks[2])
     }
     DWORD_PTR selected = masks[0] | masks[1];
     free(topology);
+    /* Both workers must have the line size used by the layout calculation. */
     if ((checked & selected) != selected)
         fail("Both selected CPUs must report 64-byte L1 data lines");
 }
@@ -367,6 +384,7 @@ static DWORD WINAPI update_counter(void *argument)
         || !QueryPerformanceCounter(&worker->start))
         return 1;
 
+    /* Each worker has a distinct object. Volatile keeps the loop’s individual loads and stores. */
     volatile uint64_t *value = worker->counter;
     for (unsigned i = 0; i < UPDATES; ++i)
         *value += 1;
@@ -391,6 +409,7 @@ static void run_case(unsigned second, const DWORD_PTR masks[2], double ms_per_ti
         if (!threads[i] || !SetThreadAffinityMask(threads[i], masks[i]))
             fail("Cannot start and pin a worker");
     }
+    /* Release the start gate only after both workers have been pinned. */
     if (!SetEvent(gate) ||
         WaitForMultipleObjects(2, threads, TRUE, INFINITE) != WAIT_OBJECT_0)
         fail("Cannot release or join the workers");
@@ -410,6 +429,7 @@ static void run_case(unsigned second, const DWORD_PTR masks[2], double ms_per_ti
     LONGLONG last_start = s0 < s1 ? s1 : s0;
     LONGLONG first_end = e0 < e1 ? e0 : e1;
     LONGLONG last_end = e0 < e1 ? e1 : e0;
+    /* The time both workers run is the intersection of their measured windows. */
     LONGLONG overlap = first_end > last_start ? first_end - last_start : 0;
 
     printf("offset=%2zu window=%7.3f ms overlap=%7.3f ms "
@@ -428,6 +448,7 @@ int main(void)
     printf("cpu_masks=0x%" PRIxPTR ",0x%" PRIxPTR "\n",
            (uintptr_t)masks[0], (uintptr_t)masks[1]);
 
+    /* Reverse the case order so neither layout is always measured first. */
     const unsigned second_word[] = {1, 8, 8, 1};
     for (size_t i = 0; i < sizeof second_word / sizeof second_word[0]; ++i)
         run_case(second_word[i], masks, 1000.0 / frequency.QuadPart);
@@ -441,11 +462,11 @@ int main(void)
 
 ~~~asm
 .loop:
-    mov rax, QWORD PTR [rcx]
-    add rax, 1
-    sub edx, 1
-    mov QWORD PTR [rcx], rax
-    jne .loop
+    mov rax, QWORD PTR [rcx]  ; 从当前线程的计数器取旧值
+    add rax, 1               ; 在寄存器中计算新值
+    sub edx, 1               ; 更新剩余迭代数和条件标志
+    mov QWORD PTR [rcx], rax  ; 写回计数器，保留循环条件标志
+    jne .loop                ; 未完成全部更新时继续
 ~~~
 
 两条 `mov` 访问的是同一个 8 字节对象。`add` 增加读出的值，`sub` 更新剩余次数并设置零标志。写回的 `mov` 不改变这一标志，因此 `jne` 依据 `edx` 是否减至零决定是否继续循环。两种布局只改变第二个核的 `rcx` 指向哪里。

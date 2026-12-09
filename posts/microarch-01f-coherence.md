@@ -263,13 +263,16 @@ static bool read_line(CoherentLine *line, unsigned core, int *value)
     CacheCopy *local = &line->l1[core];
     CacheCopy *peer = &line->l1[1u - core];
 
+    /* A still-valid local copy can answer until the invalidation reaches this core. */
     if (local->valid) {
         *value = local->value;
         return true;
     }
+    /* A read miss waits while this model has an ownership upgrade in progress. */
     if (line->upgrade.active)
         return false;
 
+    /* The peer supplies the current value before both caches become shared. */
     if (peer->valid && (peer->state == 'E' || peer->state == 'M')) {
         line->l2_value = peer->value;
         peer->state = 'S';
@@ -292,6 +295,7 @@ static void start_store(CoherentLine *line, unsigned core, int new_value)
     assert(!line->upgrade.active);
     assert(local->valid);
 
+    /* Stage the store value; the other shared copy must lose access first. */
     if (local->state == 'S' && peer->valid && peer->state == 'S') {
         line->upgrade = (Upgrade){
             .active = true,
@@ -313,6 +317,7 @@ static void deliver_invalidation(CoherentLine *line, unsigned core)
     assert(line->upgrade.active);
     assert(line->upgrade.waiting_ack[core]);
 
+    /* Delivery removes the copy. Acknowledgment reaches the writer separately. */
     line->l1[core] = (CacheCopy){.state = 'I', .valid = false, .value = 0};
 }
 
@@ -325,6 +330,7 @@ static void deliver_ack(CoherentLine *line, unsigned core)
     assert(!line->l1[core].valid);
 
     upgrade->waiting_ack[core] = false;
+    /* Only the final acknowledgment lets the pending store make the line modified. */
     if (!upgrade->waiting_ack[0] && !upgrade->waiting_ack[1]) {
         line->l1[upgrade->requestor] = (CacheCopy){
             .state = 'M',
@@ -424,6 +430,13 @@ W1=12  I/-  M/12  L2=9  ACK=[]
 核 0 先取得 E。它可以直接写并转为 M，`upgrade` 仍为空。后来核 1 读时，还是要从独占持有者取出 9。E 转 M 可以在本地完成。
 :::
 
+::: details 练习｜把读取放在失效到达和确认到达之间
+
+沿用 C 模型。核 0 请求把 5 改成 9，只把核 1 的一次读取从失效到达前移到失效已经到达、确认还没有到达写端的间隙。读取会返回什么？确认到达后重试又会返回什么？
+
+核 1 的本地副本已是 I，不能再给出 5。此时核 0 的升级仍在等待确认，程序的读取函数返回 false，表示需要重试。确认到达后，核 0 进入 M 并保存 9。重试时由核 0 提供 9，模型记录两个 L1 转为共享并更新 L2。
+:::
+
 ## 两个核心怎样原子地增加同一个计数器 {#coherence-lrsc}
 
 两个核心各执行一次计数器加一。假设计数器起初是 10，两个核心都在任何写入发生前读到 10，各自在寄存器里算出 11，随后依次写回 11。两次写入完全可以遵守缓存一致性，最终却只增加了 1。原子读改写需要让写入和它所依据的那次读取成为一个整体。RISC-V 的 Zalrsc 扩展用一对指令完成这种检查：先用 `LR` 读取并建立保留，再用 `SC` 尝试写入。
@@ -476,6 +489,7 @@ struct Counter {
 
 static uint32_t load_reserved(struct Counter *counter, unsigned hart)
 {
+    /* This single-word model needs one reservation bit per hart. */
     counter->reserved[hart] = true;
     return counter->value;
 }
@@ -483,11 +497,13 @@ static uint32_t load_reserved(struct Counter *counter, unsigned hart)
 static int store_conditional(struct Counter *counter, unsigned hart,
                              uint32_t value)
 {
+    /* Every SC consumes its hart’s reservation, even when the store fails. */
     bool valid = counter->reserved[hart];
     counter->reserved[hart] = false;
     if (!valid)
         return 1;
 
+    /* Successful SC installs the value and clears reservations on this word. */
     counter->value = value;
     counter->reserved[0] = false;
     counter->reserved[1] = false;
@@ -528,8 +544,8 @@ hart 0 retry SC=0, counter=12
 如果要做的运算已经由指令提供，可以让硬件在一次原子操作中完成读、加和写。还是两个 hart 对同一个计数器各加一，初值为 10。两边都执行下面的 RV64 指令，`a0` 指向四字节对齐的计数器。
 
 ```asm
-    li        t1, 1
-    amoadd.w  t0, t1, (a0)
+    li        t1, 1          # 增量取 1
+    amoadd.w  t0, t1, (a0)   # 原子更新计数器，并把更新前的值交给 t0
 ```
 
 `a0` 提供地址，`t1` 的低 32 位提供增量。指令在该地址读出旧字，把它与增量相加，低 32 位写回原地址。返回给 `t0` 的是**旧值**，在 RV64 上按 32 位符号扩展。把目的寄存器改成 `zero` 可以丢弃旧值，计数器仍会更新。正常完成的 `amoadd.w` 无需像上节那样由程序检查状态并重试。
@@ -560,8 +576,10 @@ C11 的 `atomic_fetch_add_explicit` 同样返回修改前的值。可以用该�
 int main(void)
 {
     atomic_uint next = 10;
+    /* Use the pre-increment value as the ID. Relaxed ordering suffices for this counter. */
     unsigned first = atomic_fetch_add_explicit(&next, 1u, memory_order_relaxed);
     unsigned second = atomic_fetch_add_explicit(&next, 1u, memory_order_relaxed);
+    /* Read the updated counter, which will supply the next ID. */
     unsigned next_id = atomic_load_explicit(&next, memory_order_relaxed);
     printf("IDs: %u, %u; next: %u\n", first, second, next_id);
     return 0;
