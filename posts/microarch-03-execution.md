@@ -26,10 +26,10 @@ book: microarch-00-intro
 设 `x10=0x20000`，该地址对齐且可读，连续八字节按小端表示 40。开始时 `x5=7`、`x7=2`、`x8=20`。另设 `x6=60`、`x9=90`，用于对照异常时恢复出的值。
 
 ```asm
-ld   x5, 0(x10)    # I0
-add  x6, x5, x7    # I1
-addi x5, x8, 1     # I2
-add  x9, x5, x7    # I3
+ld   x5, 0(x10)    # I0：加载到 x5 的第一个新版本
+add  x6, x5, x7    # I1：使用 I0 分配的 x5
+addi x5, x8, 1     # I2：为 x5 再分配一个版本，源不依赖 I0
+add  x9, x5, x7    # I3：使用 I2 分配的 x5
 ```
 
 按顺序语义，I1 使用 I0 给出的 40，得到 42。I3 使用 I2 写入的 21，得到 23。I0、I2 都写 `x5`，但要留下两个能分别供后面的指令读取的版本。I0 只依赖地址与内存，I2 只依赖 `x8` 与立即数 1。两者的数据没有联系。如果硬件只留下一个 `x5` 的物理位置，I2 提前写入会盖掉 I1 该读的值。
@@ -297,6 +297,7 @@ static const uint32_t P23 = UINT32_C(1) << 23;
 
 static void reclaim(uint32_t *free_list, uint32_t returned)
 {
+    /* Detect a register being returned twice. */
     assert((*free_list & returned) == 0);
     *free_list |= returned;
 }
@@ -308,10 +309,12 @@ static void trace(bool reuse)
     const uint32_t inner = P23;
 
     reclaim(&free_list, inner);
+    /* The outer recovery no longer owns allocations just reclaimed by the inner one. */
     outer &= ~inner;
     if (reuse) {
         assert(free_list & P23);
         free_list &= ~P23;
+        /* If reused, P23 becomes an allocation of the still-active outer branch again. */
         outer |= P23;
     }
 
@@ -348,9 +351,9 @@ B1 纠错后重新分配了 P23，但随后 B0 也解析完毕，预测正确。
 把主例的四条指令换成下面这组，仍使用 RV64。IM 是比两条加载都老的整数加法。设进入这段代码前 `x7=2`、`x5=7`、`x6=60`，`x10=0x20000`、`x11=0x41000`。两个加载地址都对齐，彼此没有数据依赖。题设让两笔访问都触发加载页错误，但第二笔先得到翻译结果。
 
 ~~~asm
-0x1000  addi x7, x7, 1       # IM
-0x1004  ld   x5, 0(x10)      # L0
-0x1008  ld   x6, 0(x11)      # L1
+0x1000  addi x7, x7, 1       # IM：在两次故障加载之前退休
+0x1004  ld   x5, 0(x10)      # L0：较老的故障加载
+0x1008  ld   x6, 0(x11)      # L1：可能先发现故障，但程序顺序更晚
 ~~~
 
 按 BOOM 文档所述，每条 ROB 记录有自己的异常标志，而错误原因、故障虚拟地址等详细信息只需为**已知最老的异常指令**保留一份。考虑以下独立于主例的教学时序，每拍最多退休一条，完成通知在下一拍才能用于退休。
@@ -405,6 +408,7 @@ IM 已退休，`x7=3`。L0 可以先退休，`x5=40` 生效。随后 L1 到达�
 将程序保存为 `ooo_retire.c`，用 GCC 或 Clang 编译后直接运行。程序会依次复算正常返回、页错误和节末的依赖练习。
 
 ```bash
+# 编译后运行，按顺序打印正常、故障及新增依赖三组轨迹。
 gcc -std=c11 -O2 -Wall -Wextra ooo_retire.c -o ooo_retire
 ./ooo_retire
 ```
@@ -480,8 +484,10 @@ static void rename_program(struct Core *core, bool dependent_i2)
         struct Instruction inst = program[i];
         struct Entry *entry = &core->rob[i];
         entry->inst = inst;
+        /* Capture both sources before installing the new destination mapping. */
         entry->physical1 = core->rename[inst.source1];
         entry->physical2 = inst.source2 < 0 ? -1 : core->rename[inst.source2];
+        /* Keep the replaced register live until this instruction retires. */
         entry->stale = core->rename[inst.logical_dest];
         entry->dest = allocate(core);
         entry->state = BUSY;
@@ -502,6 +508,7 @@ static void complete(struct Core *core, int cycle, int index, bool fault)
     case LOAD:
         assert(first + entry->inst.immediate == 0x20000);
         if (fault) {
+            /* Record the fault without producing a ready register value. */
             entry->state = FAULT;
             printf("%d fault I%d\n", cycle, index);
             return;
@@ -518,6 +525,7 @@ static void complete(struct Core *core, int cycle, int index, bool fault)
         assert(false);
         return;
     }
+    /* Writeback wakes dependent instructions without changing the committed mapping. */
     core->value[entry->dest] = result;
     core->ready[entry->dest] = true;
     entry->state = WRITTEN;
@@ -527,6 +535,7 @@ static void complete(struct Core *core, int cycle, int index, bool fault)
 static void retire(struct Core *core, int cycle)
 {
     struct Entry *entry = &core->rob[core->head];
+    /* A younger completion cannot make retirement move past this head entry. */
     if (entry->state == BUSY)
         return;
 
@@ -534,12 +543,14 @@ static void retire(struct Core *core, int cycle)
         printf("%d trap I%d\n", cycle, core->head);
         for (int i = core->head; i < INSTRUCTIONS; ++i)
             release(core, core->rob[i].dest);
+        /* Restart from the last committed mappings after discarding younger destinations. */
         memcpy(core->rename, core->committed, sizeof core->rename);
         core->head = INSTRUCTIONS;
         return;
     }
 
     core->committed[entry->inst.logical_dest] = entry->dest;
+    /* Normal retirement frees the replaced register, not the result just committed. */
     release(core, entry->stale);
     printf("%d retire I%d free P%d\n", cycle, core->head, entry->stale);
     ++core->head;
@@ -571,6 +582,7 @@ static void simulate(const char *label, bool fault, bool dependent_i2)
     };
     puts(label);
     for (int cycle = 1; core.head < INSTRUCTIONS; ++cycle) {
+        /* In this model retirement happens before the current cycle’s completion events. */
         retire(&core, cycle);
         if (core.head == INSTRUCTIONS)
             break;
@@ -624,7 +636,14 @@ dependent I2
 x5 x6 x9 x12: 41 42 43 99
 ```
 
-两种运行都有 P22 和 P23 的写回。异常运行没有把这两个编号写进提交映射，因此架构值保留原样。代码在恢复后把所有尚未退休的新目的放回空闲表，P22 中留下的旧字节不会再被当作有效的新结果。
+::: details 练习｜先停在第 9 拍结束
+
+保持正常返回时的全部条件，把观察窗口停在第 9 拍结束。x5 的重命名映射、提交映射及其提交值各是什么？这时在哪个 ROB 表项上继续等？
+
+派发 I2 时，重命名映射已变为 P22，第 4 拍该寄存器写入 21。第 9 拍只退休 I0，所以提交映射从 P5 改为 P20，提交值为 40。I1 接着成为队头，它还要等第 10 拍写回。在 I2 自己退休前，P22 的 21 已经能供后继指令使用，但读取提交状态仍会得到 40。
+:::
+
+正常与异常运行都发生了 P22 和 P23 的写回。异常运行没有把这两个编号写进提交映射，因此架构值保留原样。代码在恢复后把所有尚未退休的新目的放回空闲表，P22 中留下的旧字节不会再被当作有效的新结果。
 
 ::: details 练习｜只把 I2 的源改成 x5
 把 I2 改为 `addi x5, x5, 1`。现在它和 I3 为什么不能在 I0 返回前就算完？正常执行末尾各是多少？

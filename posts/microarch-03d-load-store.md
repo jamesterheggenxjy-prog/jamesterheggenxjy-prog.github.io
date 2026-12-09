@@ -91,7 +91,7 @@ addi x14, x12, 1    # I：使用 L 的结果
 
 ```asm
 sd   x15, 0(x10)    # S0：向 0x1000 写 7，比分支更老
-beq  x5, x0, correct
+beq  x5, x0, correct # 若实际跳转，撤销后两条错误路径指令
 sd   x11, 0(x10)    # S1：错误路径上向 0x1000 写 9
 ld   x12, 0(x10)    # L1：错误路径上读取，同址匹配 S0 和 S1
 ```
@@ -326,11 +326,13 @@ typedef struct {
 
 static unsigned byte_mask(Access access)
 {
+    /* Encode the addressed bytes within one eight-byte unit. */
     return ((1u << access.bytes) - 1u) << (access.offset % 8u);
 }
 
 static unsigned shared_bytes(Access a, Access b)
 {
+    /* Equal masks in different units describe different bytes. */
     if (a.offset / 8u != b.offset / 8u)
         return 0;
     return byte_mask(a) & byte_mask(b);
@@ -338,6 +340,7 @@ static unsigned shared_bytes(Access a, Access b)
 
 static uint64_t extract(uint64_t word, unsigned byte, unsigned count)
 {
+    /* Move the first requested byte down to bit zero. */
     uint64_t shifted = word >> (8u * byte);
     if (count == 8)
         return shifted;
@@ -347,20 +350,24 @@ static uint64_t extract(uint64_t word, unsigned byte, unsigned count)
 static LoadResult load(const uint64_t cache[2], const Store stores[],
                        size_t count, unsigned deps, Access read)
 {
+    /* Scan older stores in reverse program order, independent of slot number. */
     while (count != 0) {
         size_t i = --count;
         const Store *s = &stores[i];
+        /* Only eligible stores with resolved addresses can be compared now. */
         if (!(deps & (1u << s->slot)) || !s->address_ready)
             continue;
         unsigned overlap = shared_bytes(s->access, read);
         if (overlap == 0)
             continue;
+        /* Do not fall back to stale cache bytes when this younger overlapping store cannot supply the full load. */
         if (overlap != byte_mask(read) || !s->data_ready)
             return (LoadResult){.source = WAIT, .index = i};
         unsigned byte = read.offset - s->access.offset;
         return (LoadResult){STQ, i, extract(s->value, byte, read.bytes)};
     }
     unsigned byte = read.offset % 8u;
+    /* Use cache data only after no comparable older store overlaps. */
     uint64_t value = extract(cache[read.offset / 8u], byte, read.bytes);
     return (LoadResult){.source = CACHE, .value = value};
 }
@@ -372,6 +379,7 @@ static bool order_failed(const Store stores[], size_t resolved,
     if (!(deps & (1u << s->slot)) || !s->address_ready ||
         shared_bytes(s->access, read) == 0)
         return false;
+    /* Replay only if the newly resolved store is newer than the recorded source, or the load read cache. */
     return prior.source == CACHE || (prior.source == STQ && prior.index < resolved);
 }
 
@@ -414,6 +422,7 @@ int main(void)
     show("two halves", stores, load(cache, stores, 2, both, high));
     uint64_t updated_cache[] = {cache[0] | (stores[0].value << 48), cache[1]};
     show("older in cache", stores, load(updated_cache, stores, 2, 1u, high));
+    /* The modeled destination bytes were zero, so OR suffices for this example only. */
     updated_cache[0] |= stores[1].value << 32;
     show("both in cache", stores, load(updated_cache, stores, 2, 0, high));
 
@@ -465,6 +474,8 @@ after refetch: STQ[0] forward 0x9
 dependent add: 6 -> 10
 covered by younger store: value=9 replay=0
 ~~~
+
+对照前面的时序，可以把代码中的三个返回结果按这个顺序推导。先在依赖集合里找到地址已知、覆盖任意读字节的最新存储；整段被它覆盖且数据就绪才转发。若只覆盖一部分，或者整段覆盖但数据没到，本模型保留等待。只有未找到这样的重叠项时才读缓存；先前地址未知的存储如果后来重叠，还要检查这次读取的来源是否过旧。
 
 前五行检查地址、字节掩码和程序顺序。`wrap` 先从较新的数组元素开始，选中槽 0。`late data` 选中同一项，但要等待。跑到 `partial` 时，槽 0 的写掩码变成 `0x30`，对四字节读取只覆盖一部分。若两笔存储依次写入缓存，读取位置的四个字节应是 `cd ab 22 11`，即 `0x1122abcd`。
 
