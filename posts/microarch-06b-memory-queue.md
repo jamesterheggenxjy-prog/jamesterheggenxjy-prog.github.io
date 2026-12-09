@@ -183,6 +183,7 @@ int main(void)
     const unsigned keep = 0xdd;
     uint8_t merged[8];
 
+    /* A set mask bit preserves the corrected old byte. */
     for (unsigned i = 0; i < 8; ++i)
         merged[i] = (keep & (1u << i)) ? old_data[i] : new_data[i];
 
@@ -305,6 +306,7 @@ static void decode(unsigned address, unsigned channel_bit)
 {
     const unsigned low_mask = (1u << channel_bit) - 1;
     const unsigned channel = (address >> channel_bit) & 1;
+    /* Remove the channel-selection bit before decoding the local address. */
     const unsigned packed = (address & low_mask) | ((address >> 1) & ~low_mask);
     const unsigned burst = packed / 64;
     const unsigned column = burst % 4;
@@ -400,10 +402,13 @@ static void read_second(unsigned bank, unsigned ready)
     const unsigned first_bank = 3, first_rd = 2;
     const unsigned burst = 4, read_latency = 4, same_group_gap = 6;
     const unsigned group = bank % 2;
+    /* Compare future data bursts on the bus, not just consecutive RD commands. */
     const unsigned first_data_end = first_rd + read_latency + burst;
     const unsigned bus_limit = first_data_end - read_latency;
+    /* Use the longer column-command gap when both banks belong to the same group. */
     const unsigned gap = group == first_bank % 2 ? same_group_gap : burst;
     const unsigned group_limit = first_rd + gap;
+    /* The row, data bus and command gap must all allow the second read. */
     const unsigned rd = later(ready, later(bus_limit, group_limit));
     const unsigned data = rd + read_latency;
 
@@ -552,8 +557,10 @@ static void trace(const char *name, unsigned ready_to_pre,
 {
     const unsigned arrival = 110;
     const unsigned t_rp = 14, t_rfc = 260, t_rcd = 14, t_cl = 14;
+    /* All banks must be ready before the controller can issue PREA. */
     const unsigned pre = later(ready_to_pre, later(bank0_pre_at, bank1_pre_at));
     const unsigned ref = pre + t_rp;
+    /* Reopen the target row only after refresh has completed. */
     const unsigned act = ref + t_rfc;
     const unsigned rd = act + t_rcd;
     const unsigned data = rd + t_cl;
@@ -612,6 +619,7 @@ typedef struct {
 
 static Location decode(unsigned address)
 {
+    /* Decode this single-channel address in units of DRAM bursts. */
     unsigned burst = address / BURST_BYTES;
     return (Location){(burst >> 2) & 1u, burst >> 3, burst & 3u};
 }
@@ -620,6 +628,7 @@ static unsigned split_read(unsigned address, unsigned size)
 {
     unsigned count = 0;
     while (size != 0) {
+        /* Stop this part at its current aligned burst boundary. */
         unsigned room = BURST_BYTES - address % BURST_BYTES;
         unsigned length = size < room ? size : room;
         printf("part %u: addr=0x%04x bytes=%u\n", ++count, address, length);
@@ -631,6 +640,7 @@ static unsigned split_read(unsigned address, unsigned size)
 
 static void admission(unsigned waiting, unsigned returning, unsigned needed)
 {
+    /* Queued bursts and bursts awaiting completion both occupy admission capacity. */
     const char *result = waiting + returning + needed <= READ_LIMIT ?
                          "accept" : "retry later";
     printf("read=%u response=%u needed=%u: %s\n", waiting, returning,
@@ -654,6 +664,7 @@ static void schedule(const Read reads[4], bool row_first)
                 exit(EXIT_FAILURE);
             if (done[i])
                 continue;
+            /* With row-first enabled, rank open-row hits before row changes. */
             unsigned rank = row_first && location.row != open_row ? 1u : 0u;
             if (chosen < 0 || rank < best_rank ||
                 (rank == best_rank && reads[i].arrival < reads[chosen].arrival)) {
@@ -663,8 +674,10 @@ static void schedule(const Read reads[4], bool row_first)
         }
 
         Location location = decode(reads[chosen].address);
+        /* An open-row mismatch adds the PRE and ACT delays before RD. */
         unsigned rd = now + (location.row == open_row ? 0u : 5u);
         open_row = location.row;
+        /* Data arrives two cycles after the column command in this model. */
         unsigned ready = rd + 2;
         printf("%s col=%u select=%u RD=%u ready=%u\n",
                reads[chosen].name, location.column, now, rd, ready);
@@ -675,6 +688,7 @@ static void schedule(const Read reads[4], bool row_first)
             ++a_reads;
         }
         done[chosen] = true;
+        /* The model starts the next request only after this one finishes. */
         now = ready;
     }
     printf("mean arrival-to-ready: all=%.1f A=%.1f\n",
@@ -722,6 +736,13 @@ mean arrival-to-ready: all=10.0 A=15.5
 ::: details 练习：B 改读 A 所在的行
 
 只把 B0、B1 的地址改为 `0x1680` 和 `0x16c0`，其余条件不变。四笔请求仍然访问不同的块，分别在 bank 0、row 11 的四列。一开始没有行命中，所以先选最早到达的 A0。A0 打开 row 11 后，其余三笔都命中当前行，再按到达顺序处理。四笔依次在 11、13、15、17 周期完成，两种调度在这个输入下给出相同结果。
+:::
+
+::: details 练习｜只把开始时的打开行改成 A 的行
+
+保留 A0、A1、B0、B1 的到达时间与地址，调度仍从第 4 周期开始。只把初始打开行从 10 改成 11，采用打开行优先。本轮谁先服务，四笔读何时得到数据？
+
+行 11 对应 A，且 A0 比 A1 先到，所以先服务 A0、A1，数据分别在第 6、8 周期就绪。第 8 周期开始服务 B0，要切到行 10，RD 推到第 13 周期，数据第 15 周期就绪。B1 随后命中该打开行，第 17 周期得到数据。A0、A1 的到达时间分别为 0、1，因此从到达到就绪分别用 6、7 周期，平均 6.5 周期。原初态下，A 的平均时间是 15.5 周期。四笔请求的数量没变，打开行初态改变了队列顺序。
 :::
 
 ## 怎样分辨请求变多和请求变慢 {#memory-evidence}

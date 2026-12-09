@@ -73,6 +73,13 @@ book: microarch-00-intro
 
 A 只丢了 A2，B 也丢了原本驻留于重叠路的 B1。控制组在这一位上共用的是填充位置。加大 B 的可分配范围可以减轻 B 的自身替换，却可能重新引入这一路上的相互替换。
 
+::: details 练习｜掩码仍重叠，B 只访问同一个块
+
+保留 A 的 0111、B 的 1100 及表中初态。把 B 的三个不同块改成连续访问 B0 三次。A 随后仍读 A0、A1、A2。A 还有几次未命中？
+
+B 第一次未命中，使用空路 3；后两次命中 B0，不选择填充位置。路 2 虽然在两个掩码里都可分配，这一轮却没有新数据填进去，A2 保留。因此 A 的三次读取全部命中。掩码交集说明哪些路允许双方分配，是否发生替换还要根据该轮是否需要填充推导。
+:::
+
 ### 换了掩码，旧块为什么还能命中 {#cat-resident}
 
 另设初态。A 原来可用四路，A0 已在路 3。现在将 A 移到掩码为 `0111` 的组，B 仍只允许在路 3 填充。按 Linux `resctrl` 文档，换组改变后续分配，已有行无需立即驱逐。
@@ -264,8 +271,10 @@ struct Rmid {
 static void check_domain(struct Rmid *rmid, unsigned domain,
                          bool read_ok, unsigned bytes)
 {
+    /* Each bit identifies one domain that still blocks reuse of this RMID. */
     const unsigned bit = 1u << domain;
     if ((rmid->pending & bit) && read_ok && bytes < 256) {
+        /* Only a successful read strictly below the threshold clears this domain. */
         rmid->pending &= ~bit;
         --rmid->busy;
     }
@@ -365,7 +374,9 @@ int main(void)
     uint64_t total_units = 0;
 
     for (unsigned i = 1; i < sizeof samples / sizeof samples[0]; ++i) {
+        /* Keep the counter width to compute the modular increment across a wrap. */
         uint32_t delta = (samples[i] - samples[i - 1]) & mask;
+        /* Accumulate in software before converting counter units to bytes. */
         total_units += delta;
         printf("delta=%" PRIu32 ", bytes=%" PRIu64 ", total=%" PRIu64 "\n",
                delta, (uint64_t)delta * 64, total_units * 64);
@@ -452,9 +463,11 @@ static const unsigned mask[3][2] = {
 
 static unsigned route(const char *name, Assoc task, Cpu cpu)
 {
+    /* Resolve the task association and CPU defaults before choosing a mask. */
     unsigned closid = task.closid ? task.closid : cpu.defaults.closid;
     unsigned rmid = task.rmid ? task.rmid : cpu.defaults.rmid;
     uint64_t pqr = ((uint64_t)closid << 32) | rmid;
+    /* The same CLOSID can select a different mask in another cache domain. */
     unsigned cbm = mask[closid][cpu.domain];
     printf("%s CPU%u domain=%u pqr=%016" PRIx64 " mask=%x\n",
            name, cpu.id, cpu.domain, pqr, cbm);
@@ -464,6 +477,7 @@ static unsigned route(const char *name, Assoc task, Cpu cpu)
 static bool access(Line group[WAYS], const char *name, unsigned cbm,
                    unsigned time, bool trace)
 {
+    /* Look for a resident hit in every way before applying allocation limits. */
     for (unsigned way = 0; way < WAYS; ++way) {
         if (group[way].name && strcmp(group[way].name, name) == 0) {
             group[way].last_use = time;
@@ -475,12 +489,14 @@ static bool access(Line group[WAYS], const char *name, unsigned cbm,
 
     int chosen = -1;
     for (int way = 0; way < WAYS; ++way) {
+        /* Only ways selected by the mask may receive a new line. */
         if ((cbm & (1u << way)) == 0)
             continue;
         if (!group[way].name) {
             chosen = way;
             break;
         }
+        /* With no eligible empty way, choose the oldest among eligible residents. */
         if (chosen < 0 || group[way].last_use < group[chosen].last_use)
             chosen = way;
     }
@@ -496,6 +512,7 @@ static bool access(Line group[WAYS], const char *name, unsigned cbm,
 
 static void compare(unsigned a_mask, unsigned b_mask)
 {
+    /* Restore the same warm state before comparing each pair of masks. */
     Line group[WAYS] = {{"A0", 1}, {"A1", 2}, {"A2", 3}, {0}};
     const char *a[] = {"A0", "A1", "A2"};
     const char *b[] = {"B0", "B1", "B2"};
