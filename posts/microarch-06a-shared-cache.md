@@ -173,17 +173,21 @@ int main(void)
 {
     const unsigned port1 = 1u << 1, port2 = 1u << 2;
     struct Entry entry = { .holder = 1u, .requested = 0 };
+    /* Snapshot the filter state so a rejected request can undo its tentative registration. */
     struct Entry before = entry;
 
     entry.requested |= port1;
     show("looked up", entry);
+    /* Undo the request bit; no cache took responsibility for this request. */
     entry = before;
     show("rejected", entry);
 
     entry.requested |= port1;
     show("accepted", entry);
+    /* Probe both known holders and accepted requests that have not yet completed. */
     printf("port 2 targets: 0x%x\n", (entry.holder | entry.requested) & ~port2);
 
+    /* A completed response moves this port from pending requester to holder. */
     entry.requested &= ~port1;
     entry.holder |= port1;
     show("response", entry);
@@ -250,6 +254,7 @@ static void load_on_core1(const struct Line *line)
     unsigned value;
     unsigned dram_read = 0;
 
+    /* A dirty private owner has the newest bytes ahead of any lower-level copy. */
     if (line->dirty_owner) {
         source = "core 0";
         value = line->owner_value;
@@ -259,6 +264,7 @@ static void load_on_core1(const struct Line *line)
     } else {
         source = "memory";
         value = line->memory_value;
+        /* Only this branch sends a read to DRAM in the simplified model. */
         dram_read = 1;
     }
 
@@ -329,9 +335,11 @@ static enum Source read_block(struct Cache *cache, enum Core core, unsigned addr
 {
     const unsigned block = address / LINE_BYTES;
     assert(block < BLOCKS);
+    /* A private hit returns before generating an LLC request. */
     if (cache->private_copy[core][block])
         return PRIVATE_L2;
 
+    /* Check only the indexed LLC set, kept from oldest to newest. */
     struct CacheSet *set = &cache->llc[block % SETS];
     unsigned index = 0;
     while (index < set->used && set->blocks[index] != block)
@@ -340,6 +348,7 @@ static enum Source read_block(struct Cache *cache, enum Core core, unsigned addr
     const enum Source source = index < set->used ? LLC : LOWER;
     if (source == LOWER && set->used == WAYS) {
         index = 0;
+        /* Dropping an inclusive LLC entry also invalidates any private copies. */
         if (cache->inclusive) {
             const unsigned victim = set->blocks[0];
             for (unsigned other = 0; other < CORES; ++other)
@@ -367,11 +376,13 @@ static void replay(const char *label, const unsigned *b, unsigned count,
 
     for (unsigned i = 0; i < 3; ++i)
         read_block(&cache, A, a[i]);
+    /* Choose whether the original private copies can satisfy repeat loads. */
     if (!keep_private)
         memset(cache.private_copy[A], 0, sizeof cache.private_copy[A]);
     for (unsigned i = 0; i < count; ++i)
         read_block(&cache, B, b[i]);
     for (unsigned i = 0; i < 3; ++i)
+        /* Measure only A’s second pass, after the two warm-up streams. */
         ++hits[read_block(&cache, A, a[i])];
 
     printf("%s: L2=%u LLC requests=%u LLC hits=%u lower=%u\n", label,
@@ -403,6 +414,13 @@ only B0 and B1: L2=0 LLC requests=3 LLC hits=0 lower=3
 ~~~
 
 前两行用 `keep_private=false` 清空 A 的私有副本，复算前面的 LLC 组表。第三、四行都保留 A 第一轮取得的副本，两者的区别在于共享层替换时是否清除私有副本。第四行虽然有 `LLC requests=0`，A 仍执行了三次读取，全部在私有 L2 命中。`lower` 计的是要交给 LLC 以下层级的请求，模型只算到这一步。
+
+::: details 练习｜只改变 A 的重读顺序
+
+沿用程序最后一组的包含式 LLC。B 仍只读 B0、B1，换出 A0。A 改为按 A2、A1、A0 的顺序重读。A 的三次加载各从哪一级取得？
+
+开始重读时，只有 A0 的私有副本被撤销。先读 A2、A1，两次都在私有 L2 完成，按本模型不会改动共享层的 LRU。最后读 A0，在私有层和 LLC 都找不到，需到更下一级取回。此次填入会让 A1 的私有副本随后失效，但 A1 在这轮已经读完。结果是两次 L2 命中、一次 LLC 请求、一次下级请求。两种重读顺序在 B 完成时具有相同初态，差异来自 A 自己后续填充的先后。
+:::
 
 ## 从请求数和未命中数读出变化 {#llc-evidence}
 
