@@ -216,6 +216,86 @@ int main(void)
 原来是读、写、读、写，需要两次读，四次传输之间有三次方向切换。改为整突发写后只剩两次写，从第一笔开始到第二笔结束不再切换方向。少的是两次读和三次方向切换。实际节省的周期数还要看行状态、总线时序和仲裁。
 :::
 
+### 纠正了一次读取以后，控制器何时修复内存 {#memory-ecc-scrub-model}
+
+读回的一个码字可以在控制器里被纠正，内存中的那一份却要等一次写回才会改变。把纠错过程缩成八位教学码字。第 1、2、4 位是分组校验，第 8 位是整字偶校验。第 3、5、6、7 位保存四位数据。位置从 1 起数，在 C 程序里映射到从 0 起数的位。对收到的码字，把第 1 至 7 位中所有为 1 的位置编号异或，可得到三位综合征。再对八位一起查奇偶。只有综合征与整字奇偶一起判断，才能在最多两位出错的题设下区分单错与双错。
+
+取初始码字 `0x66`，按位置 1 至 8 写为 0、1、1、0、0、1、1、0。翻转第 5 位后读到 `0x76`。此时综合征是 5，整字为奇数个 1，控制器把第 5 位翻回并返回 `0x66`。两份码字暂时不同：请求者拿到正确值，内存仍留着 `0x76`。
+
+AMD Versal 内存控制器 PG313 的读时修复会安排对同一地址的读改写。安排修复与真正写回之间，该地址可能已经被普通写入更新，所以修复需要重新读取。下面的 C11 模型只处理明确给定的码字错误，并假定修复的重新读取和可能的写回之间没有并发写入。它不访问真实内存控制器。
+
+保存为 `ecc_scrub.c`，执行 `gcc -std=c11 -O2 -Wall -Wextra ecc_scrub.c -o ecc_scrub` 后运行。
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+enum Status { CLEAN, CORRECTED, UNCORRECTABLE };
+
+static const char *const status_name[] = {"clean", "corrected", "uncorrectable"};
+
+static enum Status decode(uint8_t received, uint8_t *result)
+{
+    unsigned syndrome = 0, parity = 0;
+    *result = received;
+    for (unsigned position = 1; position <= 8; ++position) {
+        if (!(received & (1u << (position - 1))))
+            continue;
+        parity ^= 1;
+        /* Bit 8 checks the entire word, but does not enter the group syndrome. */
+        if (position <= 7)
+            syndrome ^= position;
+    }
+    if (parity == 0)
+        return syndrome == 0 ? CLEAN : UNCORRECTABLE;
+
+    /* With at most two faults, odd parity means exactly one bit to repair. */
+    const unsigned position = syndrome ? syndrome : 8;
+    *result ^= (uint8_t)(1u << (position - 1));
+    return CORRECTED;
+}
+
+static void scrub(const char *label, uint8_t *memory)
+{
+    uint8_t decoded;
+    /* Re-read the current word; never write back a saved demand response. */
+    const enum Status status = decode(*memory, &decoded);
+    if (status == CORRECTED)
+        *memory = decoded;
+    printf("%s: %s, stored=0x%02x\n", label, status_name[status], (unsigned)*memory);
+}
+
+int main(void)
+{
+    uint8_t memory = 0x76, returned;
+    const enum Status status = decode(memory, &returned);
+    printf("demand: %s, returned=0x%02x, stored=0x%02x\n",
+           status_name[status], (unsigned)returned, (unsigned)memory);
+
+    uint8_t unchanged = memory;
+    uint8_t overwritten = 0x00; /* A normal store already wrote a new clean codeword. */
+    uint8_t double_fault = memory ^ (1u << 5);
+    scrub("same word", &unchanged);
+    scrub("after normal write", &overwritten);
+    scrub("two faults", &double_fault);
+    return 0;
+}
+```
+
+```text
+demand: corrected, returned=0x66, stored=0x76
+same word: corrected, stored=0x66
+after normal write: clean, stored=0x00
+two faults: uncorrectable, stored=0x56
+```
+
+::: details 练习｜普通写入先完成，随后旧修复请求才到
+
+第一次需求读已经返回纠正后的 `0x66`。普通写入先把当前码字改成 `0x00`，修复随后才开始。直接写入保存的旧结果会发生什么？重新读取又会得到什么？
+
+直接写回 `0x66` 会覆盖新数据。重新读取 `0x00` 时，综合征和整字偶校验均正常，模型不执行纠错写回，保留 `0x00`。若等待读取期间当前码字又出现两个错误位，则应报告不可纠正，不能把综合征当单错位置使用。不同控制器对重读和写回的并发约束，应查其具体接口说明。
+:::
+
 ## 打开的一行为什么会改变服务顺序 {#memory-row}
 
 一个内存通道有一组命令与数据通路。通道内可有多个 **rank**，每个 rank 是一起响应命令的一组器件。**bank**（存储体）是 rank 内可分别打开行的单位。**row**（行）指定存储体内一整行，列地址再从该行中选出要传输的部分。同一个 bank 的**行缓冲**保留当前激活的一行。存储体能否直接访问目标列，要看请求中的 row 和当前打开的行是否相同。
@@ -778,6 +858,7 @@ B0 在 `[0, 4)`。A0 到达时还需等一周期，随后在 `[4, 8)` 完成服�
 
 ## 参考文献
 
+- [AMD Versal PG313，读时 ECC 修复与后台巡检](https://docs.amd.com/r/en-US/pg313-network-on-chip/ECC-Scrubbing)
 - AMD 7 Series 内存控制器 UG586。[ECC 数据路径](https://docs.amd.com/r/en-US/ug586_7Series_MIS/Error-Correcting-Code) · [部分写的队列、合并与调度](https://docs.amd.com/r/en-US/ug586_7Series_MIS/Read-Modify-Write)
 
 - [gem5 v24.1.0.3 通道地址范围的交织配置](https://github.com/gem5/gem5/blob/v24.1.0.3/src/python/gem5/components/memory/memory.py#L135-L158) · [控制器内的本地地址与 DRAM 解码](https://github.com/gem5/gem5/blob/v24.1.0.3/src/mem/dram_interface.cc#L770-L846)
