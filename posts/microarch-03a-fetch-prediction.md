@@ -191,19 +191,19 @@ BOOM 文档还给出便于 SRAM 读写的实现。方向位和表示惯性的位
 下面用两段交替执行的代码看最后一行。所有指令都是四字节。入口 A 先把主程序的链接地址暂存到 `x6`。A 启动 B 后，A 与 B 各把下一次恢复的位置通过链接寄存器传给对方。
 
 ```asm
-0x2200   jal  x1, A
+0x2200   jal  x1, A # x1 记录主程序的返回地址
 0x2204   # 主程序从这里继续
 
 A:
-0x33fc   addi x6, x1, 0
-0x3400   jal  x5, B
-0x3404   jalr x5, 0(x1)
-0x3408   addi x1, x6, 0
-0x340c   jalr x0, 0(x1)
+0x33fc   addi x6, x1, 0 # 保存外层返回地址
+0x3400   jal  x5, B # x5 记录 A 中调用后的下一条地址
+0x3404   jalr x5, 0(x1) # 通过 x1 跳转，并以 x5 接收本次链接地址
+0x3408   addi x1, x6, 0 # 恢复外层返回地址
+0x340c   jalr x0, 0(x1) # 返回外层调用者，不保存链接
 
 B:
-0x4800   jalr x1, 0(x5)
-0x4804   jalr x0, 0(x5)
+0x4800   jalr x1, 0(x5) # 通过 x5 返回 A，同时在 x1 保存新链接
+0x4804   jalr x0, 0(x5) # 用 x5 中的地址返回到 A 的后续位置
 ```
 
 | 按执行顺序遇到的跳转 | 实际跳转目标 | 写入的链接值 | 操作后的 RAS，右侧为栈顶 |
@@ -427,10 +427,12 @@ typedef struct {
 
 static unsigned fold(unsigned history, unsigned length, unsigned width)
 {
+    /* Keep only the history window used by this table. */
     history &= (1u << length) - 1u;
     const unsigned mask = (1u << width) - 1u;
     unsigned result = 0;
     while (history != 0) {
+        /* Fold the history by XORing fixed-width chunks into one field. */
         result ^= history & mask;
         history >>= width;
     }
@@ -449,6 +451,7 @@ static void predict(const Table tables[TABLES], unsigned pc_index,
         unsigned row = (pc_index & 7u) ^ fold(history, length, 3);
         unsigned tag = ((pc_index >> 3) & 15u) ^ fold(history, length, 4);
         Entry entry = table->rows[row];
+        /* Reading a row does not make it a match; both valid and tag must agree. */
         bool hit = entry.valid && entry.tag == tag;
         printf("history=%u row=%u tag=%u %s\n",
                length, row, tag, hit ? "hit" : "miss");
@@ -457,8 +460,10 @@ static void predict(const Table tables[TABLES], unsigned pc_index,
 
         bool counter_taken = entry.counter >= 4;
         bool weak = entry.counter == 3 || entry.counter == 4;
+        /* If the longest match is weak, use the earlier backup direction. */
         chosen = weak ? alternate : counter_taken;
         provider_length = length;
+        /* Pass the counter’s raw direction to the next longer table as its backup. */
         alternate = counter_taken;
     }
     printf("provider length=%u final=%c\n",
@@ -484,6 +489,13 @@ int main(void)
 ~~~
 
 三次运行的最后一行依次是 `provider length=8 final=N`、`provider length=8 final=T` 和 `provider length=4 final=N`。第一次查询中，`alternate` 已接到短表计数给出的 N，长表的弱计数采用这份备用方向。即使某张较短的表自身也是弱态，传给更长表作备用的仍是该较短表计数的最高位。全都未命中时，输出会保留传入方向，此时程序用长度 0 表示没有匹配的表。
+
+::: details 练习｜两张表的行号都算对了，标记却都不匹配
+
+保持最后一次运行的 PC、历史和长表标记。再把短表第 0 行标记从 3 改为 2，传入方向仍为 T。查询会用哪张表？若只把传入方向改成 N，哪一步的结果会变？
+
+行号仍是短表第 0 行和长表第 4 行，算出的标记仍是 3 和 8。两张表读出的标记现在都是错的，因此没有 provider，保留传入的 T。改传 N 时，索引、标记和两次未命中都不变，最后输出 N。程序输出的 provider length=0 表示没有带标记表提供该次预测。
+:::
 
 ## 预测走错后怎样恢复 {#predict-recovery}
 
@@ -539,6 +551,7 @@ typedef struct {
 
 static unsigned append(unsigned history, bool taken)
 {
+    /* Append one outcome to the low end of the three-bit history. */
     return ((history << 1) | (unsigned)taken) & HISTORY_MASK;
 }
 
@@ -546,11 +559,13 @@ static Prediction predict(const unsigned pht[PHT_SIZE], unsigned pc_bits,
                           unsigned history)
 {
     unsigned index = pc_bits ^ history;
+    /* Save the query inputs so recovery and training can use the original context. */
     return (Prediction){history, index, pht[index] >= 2};
 }
 
 static void train(unsigned pht[PHT_SIZE], Prediction p, bool actual)
 {
+    /* Train the counter that made the prediction, even after the history changes. */
     unsigned *counter = &pht[p.index];
     if (actual && *counter < 3)
         ++*counter;
@@ -571,6 +586,7 @@ static void run(bool actual_b)
 
     Prediction p = predict(pht, pc_bits, 1);
     Prediction other = predict(pht, pc_bits, 4);
+    /* A predicted taken branch masks off younger instructions in the same fetch group. */
     unsigned keep = p.taken ? (1u << (b.position + 1)) - 1u :
                               (1u << GROUP_SIZE) - 1u;
     unsigned predicted_next = p.taken ? b.target : fetch_pc + 16u;
@@ -587,6 +603,7 @@ static void run(bool actual_b)
 
     if (p.taken != actual_b) {
         unsigned actual_next = actual_b ? b.target : b.branch_pc + 4u;
+        /* Discard younger speculative history before appending the resolved direction. */
         unsigned recovered = append(p.saved_history, actual_b);
         printf("redirect=0x%x, discard C\n", actual_next);
         show_history("recover at B", recovered);
@@ -631,6 +648,8 @@ commit B: PHT[4]=3, PHT[7]=1
 ~~~
 
 掩码 `0x3` 的低两位为 1，所以这次取指组只保留位置 0、1。第一次运行以 B 的实际 N 恢复，C 被丢弃，项 4 在 B 提交后降为 1。第二次运行只改 B 的真实结果。B 猜对以后，C 仍在正确的程序路径上，C 的预测可以暂时保留。如果随后 C 被确认实际为 T，就从 C 之前的 `011` 恢复并补入 1，得到 `111`。两次运行都保存了 B 原来选中的项 4。项 7 一直未写入。
+
+可以用两张纸分别记录两份状态。第一张写当前 GHR，B 猜错后把 110 改成 010，留给下一次取指使用。第二张写 B 在原取指组里保存的索引 4，直到 B 提交都用这个索引更新计数器。恢复后用 010 查下一条分支是正常操作；如果拿 010 重新给 B 算训练索引，就误把反馈写到第 7 项。
 
 ## PHR 为什么还关心分支经过哪里 {#predict-phr}
 
