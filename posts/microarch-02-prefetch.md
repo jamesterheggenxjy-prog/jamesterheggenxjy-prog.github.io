@@ -219,6 +219,7 @@ gem5 v24.1.0.3 把已构造预取包的待发队列记为 `pfq`，把等翻译�
 把 `0x1280` 在队列中等待的 9 个周期具体化。gem5 经典缓存构造 MSHR 队列时，`mshrs` 决定队列容量，`demand_mshr_reserve` 给出需求预留参数。缓存侧用于选取预取包的 `canPrefetch()` 读取的是**已经分配的项数** `allocated`，其中包括已经发往下级、仍在等待返回的事务。它在所引版本中等价于下式。这里省掉的是 MSHR 队列构造时传入的零值溢出空间。
 
 ```cpp
+// Count allocated entries, including requests already awaiting a response.
 allocated < mshrs - (demand_mshr_reserve + 1)
 ```
 
@@ -294,6 +295,15 @@ L2 在 `Cache::sendMSHRQueuePacket()` 里先检查 `cacheResponding()`，再检�
 
 本例只保留图中的一个步长表项、两个等优先级的待发槽，以及跟踪 `0x1280` 的一笔 MSHR。输入是已经通过观察过滤的地址。模型使用物理地址、4 KiB 页、没有注册 MMU。函数调用给出仲裁和返回时机，因此输出是题设的计算结果。上文的跨页翻译路径、其他在途请求、实际缓存替换和反馈统计均由各自的部件管理。
 
+先把代码中的三个对象放在同一条时间线上。步长表从空项开始，待发队列与本例的 MSHR 也都为空，关注的两条行尚未驻留。地址以字节为单位。训练阶段的前三次输入只给次序，第四次输入发生在第 200 周期。表中只跟踪 `0x1280`，另一个候选 `0x1300` 留在队列中。每个需求到达时刻都是一次独立试验。
+
+| 步骤 | 步长表留下什么 | `0x1280` 由谁保存 | 下一步怎样确定 |
+| --- | --- | --- | --- |
+| 依次观察 `0x1100`、`0x1180`、`0x1188` | 最近行 `0x1180`，步长 `0x80`，置信度 3 | 还没有候选 | `0x1188` 对齐后与上次同一行，既不加置信度也不改最近行 |
+| 第 200 周期观察 `0x1200` | 步长匹配，置信度升到 4 | 待发队列，最早第 201 周期可取 | `0x1200 + 0x80` 得到 `0x1280`，候选与源地址同页 |
+| 第 210 周期实际发出 | 沿用上一步 | 在途 MSHR | 从实际发出时刻加 90 周期，得到填充时刻 300 |
+| 第 300 周期响应到达 | 沿用上一步 | 缓存行 | 填充就绪后，本例的在途项释放 |
+
 保存为 `stride_demo.c`，用 `gcc -std=c11 -O2 -Wall -Wextra stride_demo.c -o stride_demo` 编译，再运行 `./stride_demo`。Windows 上可运行 `./stride_demo.exe`。
 
 ~~~c
@@ -331,6 +341,7 @@ typedef struct {
 static unsigned observe(StrideEntry *entry, int addr, int distance,
                         int candidates[DEGREE])
 {
+    // Train on cache-line addresses so offsets within one line do not advance the stream.
     int line = addr / LINE * LINE;
     if (!entry->valid) {
         *entry = (StrideEntry){true, line, 0, 4};
@@ -341,6 +352,7 @@ static unsigned observe(StrideEntry *entry, int addr, int distance,
     if (delta == 0)
         return 0;
 
+    // Update confidence against the old stride before deciding whether to replace it.
     if (delta == entry->stride) {
         if (entry->confidence < 7)
             ++entry->confidence;
@@ -354,11 +366,13 @@ static unsigned observe(StrideEntry *entry, int addr, int distance,
     if (entry->confidence < 4)
         return 0;
 
+    // Skip distance strides, then emit DEGREE consecutive predictions.
     for (unsigned i = 0; i < DEGREE; ++i)
         candidates[i] = line + (distance + (int)i + 1) * entry->stride;
     return DEGREE;
 }
 
+// Used for demand cancellation and issuing; keep the remaining entries in FIFO order.
 static bool remove_line(Queue *queue, int line)
 {
     for (unsigned i = 0; i < queue->count; ++i) {
@@ -374,6 +388,7 @@ static bool remove_line(Queue *queue, int line)
 
 static void enqueue(Queue *queue, int origin, int line, int cycle)
 {
+    // Without an MMU, a candidate crossing the source page cannot become a packet.
     if (origin / PAGE != line / PAGE)
         return;
     for (unsigned i = 0; i < queue->count; ++i) {
@@ -381,6 +396,7 @@ static void enqueue(Queue *queue, int origin, int line, int cycle)
             return;
     }
 
+    // Equal priorities in this model make the oldest queue entry the eviction victim.
     if (queue->count == CAPACITY)
         remove_line(queue, queue->slots[0].line);
     queue->slots[queue->count++] = (Request){line, cycle + 1};
@@ -388,6 +404,7 @@ static void enqueue(Queue *queue, int origin, int line, int cycle)
 
 static Mshr issue(Queue *queue, int cycle)
 {
+    // Readiness is only an eligibility check; the caller supplies the actual grant cycle.
     if (!queue->count || queue->slots[0].ready > cycle)
         return (Mshr){0};
     int line = queue->slots[0].line;
@@ -397,6 +414,7 @@ static Mshr issue(Queue *queue, int cycle)
 
 static void complete_if_due(Cache *cache, int cycle)
 {
+    // This model handles a fill before a demand lookup in the same cycle.
     if (cache->pending.valid && cycle >= cache->pending.fill) {
         cache->filled = true;
         cache->filled_line = cache->pending.line;
@@ -407,6 +425,7 @@ static void complete_if_due(Cache *cache, int cycle)
 static void demand(const char *label, Queue queue, Cache cache,
                    int line, int cycle)
 {
+    // queue and cache are copies: each demand tests an independent timeline.
     complete_if_due(&cache, cycle);
     printf("%s c%d: ", label, cycle);
     if (cache.filled && cache.filled_line == line) {
@@ -441,6 +460,7 @@ int main(void)
     Queue queued = {0};
     for (unsigned i = 0; i < count; ++i)
         enqueue(&queued, addresses[3], candidates[i], 200);
+    // Preserve the pre-issue queue for the case in which the port grants service late.
     Queue after_issue = queued;
     Mshr flight = issue(&after_issue, 210);
     if (!flight.valid)
@@ -477,6 +497,13 @@ cross page without MMU: 0 queued
 ~~~
 
 `observe` 的四行输出把同一行的 `0x1188` 与下一行观察区分开。候选在第 200 周期进队列，下一周期达到可取时间。主程序直到第 210 周期才调用 `issue`，模拟缓存此时才接手并启动事务。它走的仍是图 1 中 `0x1280` 的那条路径。每次调用 `demand` 都从独立的缓存和队列副本开始。`complete_if_due` 先处理需求到来前已完成的填充，更新缓存行并释放 MSHR。随后按缓存行、在途请求和待发队列的顺序查找 `0x1280`。第 208 周期的场景使用发出前的队列副本，因为这一场景里预取一直没有拿到端口。最后两行复算满队列和无 MMU 的跨页丢弃。
+
+::: details 练习｜需求和填充都在第 300 周期
+
+把第 260 周期到达的需求改到第 300 周期。其余条件不变。上述程序会查到缓存行还是 MSHR？如果另一种模型先处理同周期的需求查找，再处理填充，结论有何变化？
+
+这里先运行 `complete_if_due`。在第 300 周期，该函数先写入缓存行并释放 MSHR，需求得到命中。若同周期先做需求查找，需求看到的是仍有效的同块 MSHR，可以作为等待者接到该周期稍后返回的数据。两种模型都在第 300 周期取得数据，但记录的事件不同。用实际系统的计数器比较这两类事件时，要先查该系统在哪一步采样。
+:::
 
 ## 从填充和命中判断预取效果 {#prefetch-feedback}
 
@@ -521,9 +548,12 @@ gem5 v24.1.0.3 在公共预取队列的 `getMaxPermittedPrefetches()` 里计算�
 static unsigned budget(unsigned total, unsigned pct,
                        unsigned useful, unsigned issued)
 {
+    // With no observations of issued packets, keep the original candidate count.
     if (total == 0 || issued == 0) return total;
+    // Apply integer rounding here, then keep one minimum attempt.
     unsigned minimum = total - total * pct / 100;
     if (minimum == 0) minimum = 1;
+    // Scale only the candidates above the minimum using past usefulness.
     return minimum + (total - minimum) * useful / issued;
 }
 
@@ -536,6 +566,7 @@ int main(void)
     printf("no throttle=%u\n", budget(6, 0, 24, 80));
 
     const unsigned limit = budget(6, 75, 24, 80);
+    // A duplicate still consumes one attempt, but does not add an entry.
     const bool inserted[] = {false, true, true, true, true, true};
     unsigned added = 0;
     for (unsigned i = 0; i < limit; ++i) {
