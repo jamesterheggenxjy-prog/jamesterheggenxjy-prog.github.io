@@ -115,6 +115,8 @@ B 的第 0 至 14 列相对对齐位置的偏移为 4、8，直到 60，仍落�
 | 4 | 每个四行批次在组 0 首次填入八条行，后续列命中 | A 命中，B 的四条尾块首次进入组 1 | $12+12+3=27$ 次未命中 |
 | 8 | 首批每列交替访问组 0 的十六条行，十五列共未命中 240 次 | A 的前四行已经被换出。接下来的每次补取又推进替换，使 A 的后四行各在轮到自己之前被逐出。A、B 各未命中八次 | $240+16+3=259$ 次未命中 |
 
+八行一批时，最后一列开始前，组 0 从最旧到最新为 A4、B4、A5、B5、A6、B6、A7、B7（本段从第 0 行编号）。最后一列的 B 每次都去组 1，所以只看 A 就能算组 0 的状态。A0 未命中换出 A4，A1 换出 B4，A2 换出 A5，A3 换出 B5。轮到 A4、A5 时，它们都已经离开组 0，补取又分别换出 A6、B6。于是 A6 随后也缺失并换出 A7，A7 最后缺失并换出 B7。B 的移位确实减轻了这一列的冲突，但在本列开始时，前十五列留下的组内顺序已经决定这些替换。
+
 两种安排的最后一批都只剩第 9 行。第 0 列填入 A、B 的首块，第 15 列再为 B 填一条尾块，共三次。用后面的模型分别取 `count_misses(4096, true, 8, 4, 0x40004)` 和 `count_misses(4096, true, 8, 8, 0x40004)`，可以核对这两个总数。
 
 :::
@@ -140,6 +142,7 @@ struct Set {
 static unsigned touch(struct Set sets[], unsigned address,
                       unsigned set_count, unsigned ways)
 {
+    /* Discard the byte offset. The block selects a set and its tag. */
     unsigned block = address / LINE_BYTES;
     unsigned group = block % set_count;
     unsigned tag = block / set_count;
@@ -148,16 +151,19 @@ static unsigned touch(struct Set sets[], unsigned address,
     unsigned rank = 0;
     while (rank < set->valid && set->tag[rank] != tag)
         ++rank;
+    /* Reaching the end of the valid prefix means this set does not hold the block. */
     bool miss = rank == set->valid;
 
     if (miss) {
         if (set->valid < ways)
             ++set->valid;
         else
+            /* The last valid position is the LRU victim when the set is full. */
             rank = ways - 1;
     }
     for (unsigned i = rank; i > 0; --i)
         set->tag[i] = set->tag[i - 1];
+    /* Put the touched block at the front after shifting the intervening tags. */
     set->tag[0] = tag;
     return miss;
 }
@@ -165,12 +171,14 @@ static unsigned touch(struct Set sets[], unsigned address,
 static unsigned element_address(unsigned base, unsigned row, unsigned col,
                                 unsigned stride)
 {
+    /* Row padding changes the stride. Elements within a row are still four bytes apart. */
     return base + row * stride + col * 4;
 }
 
 static unsigned count_misses(unsigned stride, bool by_column, unsigned ways,
                              unsigned rows_per_tile, unsigned second_base)
 {
+    /* Each run starts cold. Ways can vary while total cache lines stay fixed. */
     struct Set sets[MAX_SETS] = {0};
     unsigned set_count = LINES / ways;
     unsigned misses = 0;
@@ -180,10 +188,12 @@ static unsigned count_misses(unsigned stride, bool by_column, unsigned ways,
             unsigned end = first + rows_per_tile;
             if (end > ROWS)
                 end = ROWS;
+            /* Finish all columns within this row tile before advancing to the next tile. */
             for (unsigned col = 0; col < COLS; ++col)
                 for (unsigned row = first; row < end; ++row) {
                     misses += touch(sets, element_address(BASE, row, col, stride),
                                     set_count, ways);
+                    /* A and B share the same sets; the B access can replace a line from A. */
                     if (second_base != 0)
                         misses += touch(sets, element_address(second_base, row, col, stride),
                                         set_count, ways);

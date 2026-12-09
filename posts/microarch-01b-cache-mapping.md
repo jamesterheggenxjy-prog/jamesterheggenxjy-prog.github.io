@@ -15,7 +15,7 @@ book: microarch-00-intro
 设 `a1 = 0x2bc0`。执行以下指令，加载单元先将基址与指令中的立即数相加，得到 `0x2bc8`。题设已完成地址翻译，物理地址也为 `0x2bc8`，且访问允许。该指令读取从这个地址开始的四个字节。
 
 ```asm
-lw a0, 8(a1)
+lw a0, 8(a1)  # 从 a1 加 8 的地址读一个 32 位字，结果写入 a0
 ```
 
 下面采用一个 32 KiB、8 路组相联、每行 64 字节的数据缓存。容量指数据阵列可以保存的字节数，标记和替换状态另占空间。它共有 `32768 ÷ 64 = 512` 行，每组 8 行，因此有 64 组。**组**是地址查找的范围，**路**是组内可存放一行的一个位置。组号由地址决定。同一个块在该组中可以占据任意一路。
@@ -241,11 +241,13 @@ static int access(struct Way ways[WAYS], char tag)
 {
     for (unsigned i = 0; i < WAYS; ++i) {
         if (ways[i].tag == tag) {
+            /* A hit makes this way the least likely to be evicted. */
             ways[i].rrpv = 0;
             return 1;
         }
     }
 
+    /* Prefer an empty way; otherwise keep the first way with the largest RRPV. */
     unsigned victim = 0;
     for (unsigned i = 0; i < WAYS; ++i) {
         if (!ways[i].tag) {
@@ -256,10 +258,12 @@ static int access(struct Way ways[WAYS], char tag)
     }
 
     if (ways[victim].tag) {
+        /* Raise all predictions by the amount needed to make a victim eligible. */
         const unsigned age = 3 - ways[victim].rrpv;
         for (unsigned i = 0; i < WAYS; ++i) ways[i].rrpv += age;
         printf("%c replaces %c\n", tag, ways[victim].tag);
     }
+    /* SRRIP inserts a new line with RRPV 2 in this two-bit example. */
     ways[victim] = (struct Way){tag, 2};
     return 0;
 }
@@ -289,6 +293,16 @@ reread: A=1 B=1
 :::
 
 ## 用 C 跟踪每路的字段 {#cache-model}
+
+本例把前面用于拆地址的 64 组保留下来，每组缩到两路，方便手算替换。因此组号和标记的算法沿用前例，数据容量缩为 8 KiB。把三次取数用的地址先换成缓存查找所需的字段。
+
+| 加载 | 块首址 | 块号 | 组 | 标记 | 行内偏移 |
+| --- | --- | --- | --- | --- | --- |
+| A | 0x2bc0 | 0xaf | 0x2f | 2 | 8 |
+| B | 0x3bc0 | 0xef | 0x2f | 3 | 8 |
+| C | 0x4bc0 | 0x12f | 0x2f | 4 | 8 |
+
+三条行只争同一组的两路。每个块的组号和行内偏移都一样，程序得靠标记区分 A、B、C。这样读例题的访问序列时，可以只保留这一组的两份时间记录。
 
 下面的 C11 程序从空缓存开始，依次读取 A、B、A、C、B。读请求只有在完成填充后才进入下一轮。后端有三个 64 字节块，每块在偏移 8 至 11 放入表中的四字节值。用同一串地址分别运行 LRU 和 FIFO，两次运行都从空缓存开始。
 
@@ -340,6 +354,7 @@ static uint32_t read_le32(const uint8_t *data)
 static void read_word(Line cache[SET_COUNT][WAY_COUNT], bool lru,
                       unsigned address, unsigned time)
 {
+    /* Split the byte address before checking the selected set. */
     unsigned block = address / LINE_BYTES;
     unsigned offset = address % LINE_BYTES;
     unsigned set = block % SET_COUNT;
@@ -347,6 +362,7 @@ static void read_word(Line cache[SET_COUNT][WAY_COUNT], bool lru,
     Line *ways = cache[set];
 
     unsigned way = 0;
+    /* A tag in an invalid way cannot satisfy the load. */
     while (way < WAY_COUNT && !(ways[way].valid && ways[way].tag == tag))
         ++way;
     bool hit = way < WAY_COUNT;
@@ -358,18 +374,22 @@ static void read_word(Line cache[SET_COUNT][WAY_COUNT], bool lru,
             ++way;
 
         if (way == WAY_COUNT) {
+            /* LRU compares last use; FIFO compares installation time. */
             unsigned age0 = lru ? ways[0].last_use : ways[0].inserted;
             unsigned age1 = lru ? ways[1].last_use : ways[1].inserted;
             way = age0 <= age1 ? 0 : 1;
+            /* Rebuild the victim block address before overwriting its tag. */
             old_base = (ways[way].tag * SET_COUNT + set) * LINE_BYTES;
             evict = true;
         }
 
+        /* Fetch the whole line. Offset selects the word only after a way is ready. */
         memcpy(ways[way].data, fetch(block * LINE_BYTES), LINE_BYTES);
         ways[way].tag = tag;
         ways[way].valid = true;
         ways[way].inserted = time;
     }
+    /* A hit changes last use without changing installation time. */
     ways[way].last_use = time;
 
     uint32_t value = read_le32(&ways[way].data[offset]);
