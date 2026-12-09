@@ -26,6 +26,7 @@ uint64_t sum_pass(const uint32_t *data, const uint32_t *order, size_t count)
 {
     uint64_t sum = 0;
     for (size_t i = 0; i < count; ++i) {
+        /* Load an index first, then use it to address the data array. */
         sum += data[order[i]];
     }
     return sum;
@@ -109,6 +110,7 @@ int main(int argc, char **argv)
         ordered[i] = i;
         shuffled[i] = i;
     }
+    /* Use a reproducible permutation without changing which values are visited. */
     uint32_t seed = 0x12345678u;
     for (uint32_t i = COUNT - 1; i > 0; --i) {
         uint32_t j = next_number(&seed) % (i + 1);
@@ -117,11 +119,13 @@ int main(int argc, char **argv)
         shuffled[j] = temporary;
     }
 
+    /* Both modes use the same loop and input values; only the index order differs. */
     const uint32_t *order = strcmp(argv[1], "seq") == 0 ? ordered : shuffled;
 #ifdef WINDOW_PMU
     pmu_prepare();
 #endif
     uint64_t sum = 0;
+    /* Start timing after data and indices have already been initialized. */
     double begin = seconds_now();
 #ifdef WINDOW_PMU
     pmu_start();
@@ -145,6 +149,7 @@ int main(int argc, char **argv)
 把两个源文件放在同一目录，在一条 GCC 命令中编译链接。`main.c` 提供输入和计时，`sum_kernel.c` 提供 `sum_pass` 的实现。保留独立的求和函数并关闭链接时优化，便于用 `objdump` 核对两种输入经过了同一段循环。`-fno-tree-vectorize` 让这个例子保留便于跟读的标量路径。
 
 ```bash
+# 保留标量求和并避免跨文件内联，方便对照两种模式的反汇编。
 gcc -O2 -fno-tree-vectorize -fno-lto main.c sum_kernel.c -o array_sum
 ./array_sum seq
 ./array_sum shuffle
@@ -154,6 +159,7 @@ objdump -d --disassemble=sum_pass ./array_sum
 在 Windows PowerShell 中使用 MinGW-w64 时，可用同样的源代码和编译选项。
 
 ```powershell
+# 在 Windows 构建同一个测时程序。
 gcc -O2 -fno-tree-vectorize -fno-lto main.c sum_kernel.c -o array_sum.exe
 .\array_sum.exe seq
 .\array_sum.exe shuffle
@@ -165,12 +171,12 @@ objdump -d --disassemble=sum_pass .\array_sum.exe
 下面是使用相同编译选项，在 GCC 15.2.0 的 Windows x86-64 目标上得到的循环体。省去地址、机器码和循环前后的指令。Linux 目标的参数寄存器可能不同，可以用同一条 `objdump` 命令查看自己的结果。
 
 ```asm
-mov    (%rdx),%r8d
-add    $0x4,%rdx
-mov    (%rcx,%r8,4),%r8d
-add    %r8,%rax
-cmp    %rdx,%r9
-jne    sum_pass+0x20
+mov    (%rdx),%r8d  # 取当前索引
+add    $0x4,%rdx  # 向前移动一个四字节索引
+mov    (%rcx,%r8,4),%r8d  # 由索引计算数据地址再取值
+add    %r8,%rax  # 在寄存器里累加
+cmp    %rdx,%r9  # 比较索引指针与结束地址
+jne    sum_pass+0x20  # 未越过循环范围则返回下一轮
 ```
 
 `%rdx` 指向当前索引，第一条 `mov` 把 32 位下标读入 `%r8d`。第二条指令将索引指针向前移动四字节。第三条用 `%rcx` 中的数据基址加下标乘四，读出元素。写 `%r8d` 会将 `%r8` 的高 32 位清零，下一条 `add` 据此把无符号元素加进 64 位总和。`%r9` 保存索引数组末尾地址，`cmp` 和 `jne` 控制这一轮扫描何时结束。
@@ -186,6 +192,7 @@ jne    sum_pass+0x20
 在 Linux 上，可以先从两个普遍可用的硬件事件开始。`:u` 选择用户态计数，花括号要求将周期与退休指令放入同一组。以下命令测量所启动的整个程序，准备、求和和输出都在这个计数窗口内。
 
 ```bash
+# 用事件组统计用户态周期和退休指令，进程的初始化也在测量范围内。
 perf stat -e '{cycles:u,instructions:u}' -- ./array_sum seq
 perf stat -e '{cycles:u,instructions:u}' -- ./array_sum shuffle
 ```
@@ -308,6 +315,13 @@ perf stat -e '{cycles:u,instructions:u}' -- ./array_sum shuffle
 
 组内原始读数给出 `2,000,000 / 1,000,000 = 2.0`，这是阶段 A 的 IPC。若把两个计数都按 25% 的运行比例放大四倍，求商仍是 2.0。换算不会补上阶段 B 的工作特征。题设已知整段的真实计数，因此可以算出全段 IPC 为 `3,500,000 / 4,000,000 = 0.875`。它也不等于两个阶段 IPC 的算术平均 1.25，因为两个阶段贡献的周期数不同。
 
+::: details 练习｜同样运行 25%，改为只覆盖阶段 B
+
+沿用两个阶段。假定 B 内部的指令退休速率恒定，事件组在 A 没有运行，只在 B 的三分之一时间运行。整段的运行比例、组内读数和 IPC 分别是多少？
+
+组计到 1,000,000 个周期与 500,000 条退休指令。线程一直运行且频率相同，因此组仍只覆盖整段的 25%。这次原始读数的 IPC 是 0.5。把两项读数都乘四，IPC 仍是 0.5。上一种只覆盖 A 的安排有相同的运行比例，IPC 却是 2.0。全段 IPC 按题设仍为 0.875。只有运行比例时，无法判断组实际采到的是哪一段。
+:::
+
 ::: details 练习｜每个阶段都计一半
 
 保持两个阶段内部的事件速率各自恒定。若事件组在每个阶段都恰好运行一半时间，原始计数的比值是多少？
@@ -338,12 +352,14 @@ A 和 B 各自可以计数，但都只能用槽 2。其余三个槽即使空闲�
 static void place(const char *name, unsigned first_allowed,
                   unsigned second_allowed, unsigned available)
 {
+    /* Event masks specify eligibility; available also removes slots held by other events. */
     const unsigned first = first_allowed & available;
     const unsigned second = second_allowed & available;
 
     for (unsigned i = 0; i < 4; ++i) {
         if (!(first & (1u << i))) continue;
         for (unsigned j = 0; j < 4; ++j) {
+            /* The two events need distinct compatible slots in the same interval. */
             if (i != j && (second & (1u << j))) {
                 printf("%s: slots %u and %u\n", name, i, j);
                 return;
@@ -427,7 +443,9 @@ void pmu_prepare(void)
                            PERF_FORMAT_TOTAL_TIME_ENABLED |
                            PERF_FORMAT_TOTAL_TIME_RUNNING
         };
+        /* Open cycles as the group leader, then attach the instruction event. */
         int group = i == CYCLES ? -1 : counters[CYCLES];
+        /* Count the current thread and follow it across CPU migration. */
         long fd = syscall(SYS_perf_event_open, &attr, 0, -1, group,
                           PERF_FLAG_FD_CLOEXEC);
         if (fd < 0)
@@ -440,12 +458,14 @@ void pmu_prepare(void)
 
 void pmu_start(void)
 {
+    /* Enabling the leader starts the group together. */
     if (ioctl(counters[CYCLES], PERF_EVENT_IOC_ENABLE, 0) < 0)
         fail("PERF_EVENT_IOC_ENABLE");
 }
 
 void pmu_stop(void)
 {
+    /* Stop the measured group before reading or printing results. */
     if (ioctl(counters[CYCLES], PERF_EVENT_IOC_DISABLE, 0) < 0)
         fail("PERF_EVENT_IOC_DISABLE");
 }
@@ -467,6 +487,7 @@ void pmu_report(void)
     bool seen[EVENT_COUNT] = {false};
     for (unsigned i = 0; i < EVENT_COUNT; ++i) {
         for (unsigned j = 0; j < EVENT_COUNT; ++j) {
+            /* Identify each counter by its event ID in the group response. */
             if (result.events[i].id == ids[j]) {
                 values[j] = result.events[i].value;
                 seen[j] = true;
@@ -477,6 +498,7 @@ void pmu_report(void)
 
     printf("enabled_ns=%" PRIu64 " running_ns=%" PRIu64 "\n",
            result.enabled, result.running);
+    /* Reject unusable counts before dividing by the measured cycles. */
     if (!seen[CYCLES] || !seen[INSTRUCTIONS] || result.running == 0 ||
         values[CYCLES] == 0) {
         fputs("No usable IPC for this run\n", stderr);
@@ -489,6 +511,7 @@ void pmu_report(void)
 ~~~
 
 ~~~bash
+# 启用带有明确开始、结束边界的进程内 PMU 测量。
 gcc -O2 -fno-tree-vectorize -fno-lto -DWINDOW_PMU \
     main.c sum_kernel.c pmu_window.c -o array_sum_pmu
 ./array_sum_pmu seq
@@ -531,12 +554,14 @@ gcc -O2 -fno-tree-vectorize -fno-lto -DWINDOW_PMU \
 
 static int64_t count_from_snapshot(int64_t offset, bool active, uint64_t raw)
 {
+    /* With no assigned hardware slot, the offset alone is the software count. */
     if (!active)
         return offset;
 
     const uint64_t modulus = UINT64_C(1) << 48;
     uint64_t bits = raw & (modulus - 1);
     int64_t signed_count = (int64_t)bits;
+    /* Sign-extend a 48-bit hardware counter before adding it to the offset. */
     if (bits & (modulus >> 1))
         signed_count -= (int64_t)modulus;
     return offset + signed_count;
@@ -643,7 +668,9 @@ struct Ring {
 
 static void sample(struct Ring *ring, char name)
 {
+    /* Derive free bytes from the logical positions, including the reserved byte. */
     unsigned available = CAPACITY - 1 - (ring->head - ring->tail);
+    /* A pending loss record needs room before the next sample can be appended. */
     unsigned need = SAMPLE_SIZE + (ring->lost ? LOST_SIZE : 0);
     if (available < need) {
         ++ring->lost;
@@ -652,6 +679,7 @@ static void sample(struct Ring *ring, char name)
         return;
     }
 
+    /* Wrap the byte offset only when placing a record into the physical ring. */
     printf("%c saved: offset=%u reported_lost=%u\n", name,
            (ring->head + need - SAMPLE_SIZE) % CAPACITY, ring->lost);
     ring->head += need;
