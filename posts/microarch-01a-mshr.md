@@ -260,6 +260,7 @@ struct Cache {
 static void respond(struct Request *request, const uint8_t bytes[],
                     unsigned offset, unsigned cycle, const char *source)
 {
+    /* Assemble only this load’s four bytes in little-endian order. */
     uint32_t word = 0;
     for (unsigned i = 0; i < 4; ++i)
         word |= (uint32_t)bytes[offset + i] << (8 * i);
@@ -270,6 +271,7 @@ static void respond(struct Request *request, const uint8_t bytes[],
 
 static void install(struct Cache *cache, unsigned line)
 {
+    /* Give each line a deterministic byte pattern so offsets can be verified. */
     for (unsigned i = 0; i < LINE_BYTES; ++i)
         cache->data[line][i] = (uint8_t)(line * LINE_BYTES + i);
     cache->resident[line] = true;
@@ -279,12 +281,14 @@ static void fill(struct Cache *cache, struct Miss *miss,
                  struct Request reads[], unsigned cycle)
 {
     unsigned line = miss->line;
+    /* One lower-level response installs a line and supplies every recorded target. */
     install(cache, line);
     for (unsigned i = 0; i < miss->count; ++i) {
         struct Request *request = &reads[miss->targets[i]];
         respond(request, cache->data[line], request->address - base[line],
                 cycle, "fill");
     }
+    /* Release the block’s slot only after all targets have been served. */
     miss->used = false;
 }
 
@@ -297,12 +301,14 @@ static void accept(struct Cache *cache, struct Request reads[], unsigned index,
     while (line < LINES && base[line] != block)
         ++line;
     assert(line < LINES && request->address - block <= LINE_BYTES - 4);
+    /* A resident line can answer immediately, including one filled earlier this cycle. */
     if (cache->resident[line]) {
         respond(request, cache->data[line], request->address - block,
                 cycle, "hit");
         return;
     }
 
+    /* Remember the first free slot, but search for an existing miss to the block first. */
     struct Miss *empty = NULL;
     for (unsigned i = 0; i < entries; ++i) {
         struct Miss *miss = &cache->pending[i];
@@ -310,6 +316,7 @@ static void accept(struct Cache *cache, struct Request reads[], unsigned index,
             if (!empty)
                 empty = miss;
         } else if (miss->line == line) {
+            /* Check this block’s target list separately from the number of free MSHRs. */
             if (miss->count < target_limit) {
                 miss->targets[miss->count++] = index;
                 request->state = WAITING;
@@ -324,6 +331,7 @@ static void accept(struct Cache *cache, struct Request reads[], unsigned index,
         request->state = RETRY;
         return;
     }
+    /* Allocation records a waiter but does not send the request to the lower level. */
     *empty = (struct Miss){ .used = true, .line = line,
                             .targets = {index}, .count = 1 };
     request->state = WAITING;
@@ -339,9 +347,11 @@ static void simulate(unsigned entries, unsigned target_limit,
         {"R1", 0x1044, 10, NEW}, {"R2", 0x1064, r2_arrival, NEW},
         {"H",  0x110c, 16, NEW}, {"R3", 0x10c8, 18, NEW},
     };
+    /* Only C starts resident. A and B must be fetched. */
     install(&cache, C);
     printf("entries=%u targets=%u R2=%u\n", entries, target_limit, r2_arrival);
 
+    /* Process responses, then arrivals and retries, then one downlink grant. */
     for (unsigned cycle = 10; cycle <= 150; ++cycle) {
         for (unsigned i = 0; i < entries; ++i) {
             struct Miss *miss = &cache.pending[i];
@@ -358,6 +368,7 @@ static void simulate(unsigned entries, unsigned target_limit,
             if (!miss->used || miss->sent || (miss->line == A && cycle < 12))
                 continue;
             miss->sent = true;
+            /* Count service latency from the accepted send, not from allocation. */
             miss->return_at = cycle + delay[miss->line];
             printf("down %u 0x%04x\n", cycle, base[miss->line]);
             break;
@@ -376,6 +387,8 @@ int main(void)
     return 0;
 }
 ```
+
+把表中的字节与代码对照时，先看数据来源。模型在建行时令 A、B、C 分别从字节值 0、64、128 开始递增。R2 的字节地址减去 A 的块首址得到偏移 36，取第 36 至 39 字节，即十六进制 24、25、26、27。按小端顺序拼成 0x27262524。同一份 A 的回包，也会按偏移 4 至 7 单独回应 R1。输出中的 down 行按块计数，up 行按原始请求计数。
 
 程序依次运行四组题设。下面列出第一组的完整输出。其余三组可以用 `entries`、`targets` 和 `R2` 各行找到，再对照后面的表检查变化的事件。
 

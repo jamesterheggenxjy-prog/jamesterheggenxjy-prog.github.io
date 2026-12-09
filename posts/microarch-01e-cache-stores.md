@@ -28,8 +28,8 @@ book: microarch-00-intro
 设 `a0 = 0x1000`、`t0 = 9`、`t1 = 12`。以下两条 `sw` 分别把源寄存器的低 32 位写到基址加立即数得到的地址。设下一级中 A 行的范围为 `0x1000` 至 `0x103f`，其中连续三个字的初值为 5、11、17。
 
 ```asm
-sw t0, 32(a0)
-sw t1, 36(a0)
+sw t0, 32(a0)  # 把 9 写入 A 的字节 0x20 至 0x23
+sw t1, 36(a0)  # 把 12 写入 A 的字节 0x24 至 0x27
 ```
 
 | 行内偏移 | 下一级原有字节 | 第一条写入后，本级字节 | 第二条写入后，本级字节 |
@@ -227,6 +227,18 @@ C 填入时没有新包进写队列，占用仍为 2。下一条旧写回被下�
 
 下面的 C11 模型保存第 0 组的两路，以及一个可移交整行的写回槽。`way[0]` 是最近使用的一路，`way[1]` 是较久未用的一路。为便于复算，模型把直达写入和已接受的写回立即记入下一级。这里只计算传输的数据字节，不计命令和地址。
 
+先按写分配、写回的一组运行手算。缓存和写回槽初始都为空，A 在下一级的三个字依次为 5、11、17。表中箭头以本级缓存为参照，只记录当步实际传输的数据。
+
+| 执行完哪一步 | 本级两路从最近到最久 | 写回槽 | 这一步的传输 |
+| --- | --- | --- | --- |
+| 读 B | B、空 | 空 | 向上取 B，64 字节 |
+| 两次写 A | A（脏）、B | 空 | 第一次向上取 A，64 字节；第二次命中 |
+| 再读 B | B、A（脏） | 空 | 无 |
+| 读 C | C、B | A，字值 9、12、17 | 向上取 C，64 字节 |
+| 下一级接收写回 | C、B | 空 | 向下送 A，64 字节 |
+
+读 C 时移出 A，只把脏数据转交给本级的写回槽。此时下一级仍保存 5、11、17。直到最后一步，下一级才收到整行。因而这段窗口累计向上 192 字节、向下 64 字节。如果窗口停在读 C 刚完成时，向上仍是 192 字节，向下则是 0。
+
 保存为 `cache_write.c`，用 `gcc -std=c11 -O2 -Wall -Wextra cache_write.c -o cache_write` 编译并运行。
 
 ```c
@@ -285,12 +297,14 @@ static enum Result get_line(struct Cache *cache, unsigned block)
     int hit = find(cache, block);
     if (hit == 0)
         return READY;
+    /* Promote the old second way without reading any data from the lower level. */
     if (hit == 1) {
         struct Line recent = cache->way[0];
         cache->way[0] = cache->way[1];
         cache->way[1] = recent;
         return READY;
     }
+    /* Wait for the buffered copy before rereading this block from the lower level. */
     if (cache->writeback.valid && cache->writeback.block == block)
         return WAIT_SAME_BLOCK;
 
@@ -298,10 +312,12 @@ static enum Result get_line(struct Cache *cache, unsigned block)
     if (victim->valid && victim->dirty) {
         if (cache->writeback.valid)
             return WAIT_BUFFER_SPACE;
+        /* Copy the address and the entire dirty line before reusing the cache way. */
         cache->writeback = *victim;
     }
 
     cache->way[1] = cache->way[0];
+    /* A newly fetched line is clean before any store changes it. */
     cache->way[0] = (struct Line){ .valid = true, .block = block };
     memcpy(cache->way[0].bytes, cache->lower[block], LINE);
     cache->up_bytes += LINE;
@@ -311,16 +327,19 @@ static enum Result get_line(struct Cache *cache, unsigned block)
 static enum Result store_word(struct Cache *cache, unsigned block,
                               unsigned offset, uint32_t value)
 {
+    /* No-write-allocate bypasses only on a miss; on a hit it also updates the cached copy. */
     if (cache->policy != BYPASS_ON_MISS || find(cache, block) >= 0) {
         enum Result result = get_line(cache, block);
         if (result != READY)
             return result;
         put_word(cache->way[0].bytes, offset, value);
         if (cache->policy == WRITE_BACK) {
+            /* Write-back keeps the new word here until the dirty line is accepted below. */
             cache->way[0].dirty = true;
             return READY;
         }
     }
+    /* A write-through or bypass path sends only the four modified bytes. */
     put_word(cache->lower[block], offset, value);
     cache->down_bytes += 4;
     return READY;
@@ -332,6 +351,7 @@ static void send_writeback(struct Cache *cache)
     memcpy(cache->lower[cache->writeback.block],
            cache->writeback.bytes, LINE);
     cache->down_bytes += LINE;
+    /* Free the slot after handing the full line to the lower level. */
     cache->writeback.valid = false;
 }
 
@@ -371,6 +391,7 @@ int main(void)
     struct Cache bypass = run(BYPASS_ON_MISS, true);
     struct Cache skip_b = run(WRITE_BACK, false);
 
+    /* Compare the stale lower copy and the data held in the writeback slot. */
     print_pair("lower before send", wb.lower[A]);
     print_pair("writeback slot", wb.writeback.bytes);
     require(get_line(&wb, A), WAIT_SAME_BLOCK);
@@ -383,6 +404,7 @@ int main(void)
            bypass.up_bytes, bypass.down_bytes);
     printf("skip second B, bytes down: %u\n", skip_b.down_bytes);
 
+    /* Retry after writing back A, outside the reported traffic window. */
     require(get_line(&wb, A), READY);
     assert(word(wb.way[0].bytes, 0x20) == 9);
     return 0;
