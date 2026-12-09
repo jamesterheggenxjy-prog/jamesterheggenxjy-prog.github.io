@@ -767,6 +767,77 @@ E saved: offset=0 reported_lost=2
 四个读结果从第 83 周期全部齐备提前到第 73 周期，但另一项输入还是第 100 周期才就绪。最后一条计算的最早开始时刻仍为 100。即使测到了内存侧的改善，也要看被缩短的等待是否限制了最终完成时间。
 :::
 
+### 观察窗口切到遍历中间，怎样计开始、完成与占用 {#pmu-walk-window}
+
+考察只处理本程序公开数据的两次加载。以 Intel Skylake Server 的事件定义为背景，题设给出两个独立遍历的起止时刻。C 在第 10 周期开始，到第 30 周期完成；D 在第 16 周期开始，到第 26 周期完成。两次都成功，省略嵌套翻译与额外遍历。用半开区间表示活动和测量窗口。例如 [15,30) 包括第 15 周期，不包括第 30 周期。
+
+开始和完成是瞬时事件，判断相应时刻是否落在窗口内。`WALK_ACTIVE` 按窗口内至少一个遍历器工作的周期数增加，`WALK_PENDING` 则把各遍历器在窗口内工作了多少周期加起来。把同一段执行逐拍填入下表，可以看出四种计数如何各自变化。
+
+| 计数窗口 | 开始次数 | 完成次数 | 有遍历器在忙的周期 | 工作周期之和 |
+| --- | ---: | ---: | ---: | ---: |
+| [10,31) | 2 | 2 | 20 | 30 |
+| [15,25) | 1 | 0 | 10 | 19 |
+| [15,31) | 1 | 2 | 15 | 25 |
+
+第二行中，C 在开启计数前已经开始，D 的开始落在窗口里。C 在整个十周期内都在忙，D 只从 16 工作到 25 前，共贡献九周期，所以工作周期之和是 19。把窗口终点移到 31 后，两次完成都被记录，但 C 的开始仍在窗口外。一段计数里出现完成次数多于开始次数，可以由窗口两端的在途工作解释。占用计数也不能直接换成任务停顿时间。
+
+下面的 C11 程序只复算题设中的事件和区间。保存为 `walk_window.c`，用 `gcc -std=c11 -O2 -Wall -Wextra walk_window.c -o walk_window` 编译运行。
+
+```c
+#include <assert.h>
+#include <stdio.h>
+
+struct Walk { unsigned start, end; };
+
+static void report(unsigned begin, unsigned end)
+{
+    const struct Walk walks[] = {{10, 30}, {16, 26}};
+    unsigned started = 0, completed = 0, active = 0, pending = 0;
+
+    assert(begin <= end);
+    for (unsigned tick = begin; tick < end; ++tick) {
+        unsigned busy = 0;
+        for (unsigned i = 0; i < sizeof walks / sizeof walks[0]; ++i) {
+            const struct Walk *w = &walks[i];
+            /* Count boundary events separately from occupancy of [start, end). */
+            started += tick == w->start;
+            completed += tick == w->end;
+            busy += w->start <= tick && tick < w->end;
+        }
+        /* One active cycle can contribute several pending walk cycles. */
+        active += busy != 0;
+        pending += busy;
+    }
+    printf("[%u,%u): start=%u complete=%u active=%u pending=%u\n",
+           begin, end, started, completed, active, pending);
+}
+
+int main(void)
+{
+    report(10, 31);
+    report(15, 25);
+    report(15, 31);
+    report(15, 30);
+    return 0;
+}
+```
+
+```text
+[10,31): start=2 complete=2 active=20 pending=30
+[15,25): start=1 complete=0 active=10 pending=19
+[15,31): start=1 complete=2 active=15 pending=25
+[15,30): start=1 complete=1 active=15 pending=25
+```
+
+::: details 练习｜终点提前一个周期，哪些计数会变
+
+把第三行窗口改成 [15,30)。为什么两个占用计数不变，完成次数却少了一个？
+
+C 在第 29 周期仍在执行，第 30 周期才结束。新窗口仍覆盖从 15 到 29 的全部忙碌周期，因此两个占用计数不变。被排除的第 30 周期正好有 C 的完成事件，所以只剩 D 的完成。
+:::
+
+读数的含义还取决于分母。上一题用同一批翻译事件改变窗口；下面改用固定窗口内的两组已知标签，区分“读数判快”和“已知状态确实存在”。假定状态存在时有 90% 判快，状态不存在时有 5% 判快。在 100 条存在、100 条不存在的记录中，有 90 条真快和 5 条误判，占比是 90/95。若存在的仍是 100 条，不存在的增至 2,000 条，则有 90 条真快和 100 条误判，占比变为 90/190。两个条件下的判定比例都没变，快读数的证据强度却因样本构成而变。实际数据的标签应独立于计时阈值取得。
+
 <span id="阈值判断要带上分母" data-moved-section="./microarch-04b-observation.html#evidence-base-rate" aria-hidden="true"></span>
 
 本节的计时和事件计数用于解释一段工作为什么变慢。下一节再用[阈值误判和样本比例](./microarch-04b-observation.md#evidence-base-rate)回答另一类问题：单次读数有多大把握支持某个状态判断。
