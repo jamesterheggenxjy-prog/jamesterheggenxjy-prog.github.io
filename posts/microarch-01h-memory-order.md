@@ -20,8 +20,8 @@ book: microarch-00-intro
 # 约定 s0 = &x，s1 = &y；x、y 初值均为 0。
 # Hart 0                         # Hart 1
 li   t0, 1                       li   t0, 1
-sw   t0, 0(s0)                   sw   t0, 0(s1)
-lw   t1, 0(s1)                   lw   t1, 0(s0)
+sw   t0, 0(s0)                   sw   t0, 0(s1)  # 各写一个不同地址
+lw   t1, 0(s1)                   lw   t1, 0(s0)  # 各读对方写入的地址
 # 观察 t1：Hart 0 得到 r0，Hart 1 得到 r1。
 ```
 
@@ -60,6 +60,8 @@ lw   t1, 0(s1)                   lw   t1, 0(s0)
 
 下面的程序逐一检查四个操作的 24 种排列。初值都是 0，每个写操作将对应变量置为 1。读操作记录执行到该位置时的值。分别改变两侧是否有栅栏，比较能得到的读数。程序实现的是上面四条指令的顺序推导，运行结果与宿主机器是否采用 RVWMO 无关。
 
+先固定目标读数为 (0,0)，只保留 Hart 0 的栅栏。Ry 必须在 Wy 之前，Rx 必须在 Wx 之前，再加上 Wx 在 Ry 之前，四个事件只能排成 Rx、Wx、Ry、Wy。因此表中这一格是 1。两边都保留栅栏时，多出 Wy 在 Rx 之前的约束，这唯一一条路径也被剪掉，于是该格变成 0。下面的程序另把读到 1 的情况一并计数。
+
 ~~~c
 #include <stdbool.h>
 #include <stdio.h>
@@ -69,6 +71,7 @@ enum operation { WX, RY, WY, RX, OP_COUNT };
 static void enumerate(unsigned used, int x, int y, int r0, int r1,
                       bool fence0, bool fence1, unsigned counts[2][2])
 {
+    /* Count a result only after every operation has been placed exactly once. */
     if (used == (1u << OP_COUNT) - 1u) {
         ++counts[r0][r1];
         return;
@@ -78,11 +81,13 @@ static void enumerate(unsigned used, int x, int y, int r0, int r1,
         unsigned bit = 1u << op;
         if (used & bit)
             continue;
+        /* A fenced read cannot be placed until that hart’s write is in the order. */
         if (op == RY && fence0 && !(used & (1u << WX)))
             continue;
         if (op == RX && fence1 && !(used & (1u << WY)))
             continue;
 
+        /* Pass the updated memory state and any captured load value into this branch. */
         enumerate(used | bit, op == WX ? 1 : x, op == WY ? 1 : y,
                   op == RY ? y : r0, op == RX ? x : r1,
                   fence0, fence1, counts);
@@ -131,7 +136,9 @@ static atomic_int ready = 0;
 static void *producer(void *unused)
 {
     (void)unused;
+    /* Write the payload before publishing the flag. */
     atomic_store_explicit(&payload, 42, memory_order_relaxed);
+    /* This release publishes the earlier payload write to the acquiring reader. */
     atomic_store_explicit(&ready, 1, memory_order_release);
     return NULL;
 }
@@ -139,8 +146,10 @@ static void *producer(void *unused)
 static void *consumer(void *unused)
 {
     (void)unused;
+    /* Only the load reading 1 can synchronize with the producer’s release. */
     while (atomic_load_explicit(&ready, memory_order_acquire) == 0) {
     }
+    /* The flag already provides the required ordering for this relaxed load. */
     int value = atomic_load_explicit(&payload, memory_order_relaxed);
     assert(value == 42);
     printf("payload=%d\n", value);
@@ -226,12 +235,14 @@ struct AddressSpace {
 
 static void synchronize(struct AddressSpace *mm, unsigned hart)
 {
+    /* Represent the local instruction synchronization by making the new version fetchable. */
     mm->fetch[hart] = mm->instruction_memory;
 }
 
 static void enter_address_space(struct AddressSpace *mm, unsigned hart)
 {
     unsigned bit = 1u << hart;
+    /* A pending bit causes local synchronization when this hart enters the address space. */
     if (mm->stale & bit) {
         mm->stale &= ~bit;
         synchronize(mm, hart);
@@ -240,6 +251,7 @@ static void enter_address_space(struct AddressSpace *mm, unsigned hart)
 
 int main(void)
 {
+    /* Start with all three harts marked and all three fetch paths holding the old version. */
     struct AddressSpace a = { 0x7, 9, { 5, 5, 5 } };
     a.stale &= ~1u;
     synchronize(&a, 0);

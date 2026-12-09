@@ -38,20 +38,25 @@ static bool poll_slot(struct device *dev, struct rx_slot *slot,
 {
     struct rx_desc *desc = slot->desc;
 
+    /* Leave the buffer untouched while the device still owns the descriptor. */
     if (le32_to_cpu(READ_ONCE(desc->owner)) != RX_CPU)
         return false;
 
+    /* Order descriptor and buffer reads after observing the device’s ownership handoff. */
     dma_rmb();
     unsigned int len = le32_to_cpu(READ_ONCE(desc->packet_len));
     if (len > 0 && len <= slot->capacity) {
+        /* Make the streaming buffer accessible to the CPU before reading the payload. */
         dma_sync_single_for_cpu(dev, slot->dma, slot->capacity,
                                 DMA_FROM_DEVICE);
         consume_packet(slot->buf, len);
+        /* Finish CPU access before handing the streaming buffer back to the device. */
         dma_sync_single_for_device(dev, slot->dma, slot->capacity,
                                    DMA_FROM_DEVICE);
     }
 
     WRITE_ONCE(desc->packet_len, cpu_to_le32(0));
+    /* Publish the reset fields before transferring ownership back to the device. */
     dma_wmb();
     WRITE_ONCE(desc->owner, cpu_to_le32(RX_DEVICE));
     writel(RX_NOTIFY, doorbell);
@@ -63,7 +68,7 @@ static bool poll_slot(struct device *dev, struct rx_slot *slot,
 
 ### 用 C 复算何时会读到上一包
 
-下面把物理行简化成其中一个字节。`read_cpu()` 在缓存有效时使用缓存的值，否则重新取数。程序依次比较直接读、完成后同步，以及过早同步并读取。它只复算上面的缓存状态，函数调用顺序由题设给定。
+下面把物理行简化成其中一个字节。`read_cpu()` 在缓存有效时使用缓存的值，否则重新取数。程序依次比较直接读、完成后同步、过早同步并读取，以及在设备完成后补做同步。最后一种情形复算 CPU 在设备持有缓冲区期间已投机装入旧副本时会发生什么。本模型用一次读取模拟旧行装入，驱动仍须按所有权规则访问。它只复算上面的缓存状态，函数调用顺序由题设给定。
 
 ```c
 #include <stdbool.h>
@@ -77,6 +82,7 @@ struct Line {
 
 static unsigned read_cpu(struct Line *line)
 {
+    /* On a cache miss, fetch the current memory byte and cache it. */
     if (!line->valid) {
         line->cached = line->memory;
         line->valid = true;
@@ -86,6 +92,7 @@ static unsigned read_cpu(struct Line *line)
 
 static void sync_for_cpu(struct Line *line)
 {
+    /* This model only invalidates a clean cached copy; it does not simulate dirty lines. */
     line->valid = false;
 }
 
@@ -104,8 +111,18 @@ int main(void)
 
     sync_for_cpu(&early);
     (void)read_cpu(&early);
+    /* A noncoherent device updates memory without invalidating the cached byte. */
     early.memory = 0x42;
     printf("sync and read early:   0x%02x\n", read_cpu(&early));
+
+    /* Start from the same timing, then synchronize once the device is done. */
+    struct Line resynced = direct;
+    resynced.memory = 0x11;
+    sync_for_cpu(&resynced);
+    (void)read_cpu(&resynced);
+    resynced.memory = 0x42;
+    sync_for_cpu(&resynced);
+    printf("sync again after done: 0x%02x\n", read_cpu(&resynced));
     return 0;
 }
 ```
@@ -114,9 +131,10 @@ int main(void)
 complete, no sync:     0x11
 complete, then sync:   0x42
 sync and read early:   0x11
+sync again after done: 0x42
 ```
 
-第三行里，第一次 CPU 读取发生在设备写入之前，把 `0x11` 又装回了缓存。设备后来写入 `0x42`，仍没有使它失效。这个分支说明同步调用放在哪里很重要。诊断真实驱动时，先查三件事：设备拿到的地址是否经 [IOMMU](./microarch-02b-iommu.md#iommu-device-translation) 指向正确页面，设备是否已经完成本轮写入，以及 CPU 的后续读取是否从正确副本取数。改变任一个条件，都可能让 CPU 看不到本轮收到的数据。
+第三行里，第一次 CPU 读取发生在设备写入之前，把 `0x11` 又装回了缓存。设备后来写入 `0x42`，仍没有使它失效。第四行在设备完成后再次清除有效位。下一次 CPU 加载时必须重新取数，读到 0x42。这里能判断结果的依据是同步时的副本状态和设备写入的时刻。诊断真实驱动时，先查三件事：设备拿到的地址是否经 [IOMMU](./microarch-02b-iommu.md#iommu-device-translation) 指向正确页面，设备是否已经完成本轮写入，以及 CPU 的后续读取是否从正确副本取数。改变任一个条件，都可能让 CPU 看不到本轮收到的数据。
 
 ::: details 练习｜把描述符和缓冲区都改成一致分配
 
@@ -153,13 +171,13 @@ Linux v6.12 的 RISC-V 非一致 DMA 路径正好把这些步骤放在两个接�
 ```asm
 # 向设备交接前
 addi t0, a0, 64
-cbo.clean (a0)
-cbo.clean (t0)
+cbo.clean (a0)  # 把第一块的脏数据送到共同可见点
+cbo.clean (t0)  # 最后 36 个包字节也占用整块维护范围
 
 # 收到设备完成后，a0 仍为原缓冲区起点
 addi t0, a0, 64
-cbo.inval (a0)
-cbo.inval (t0)
+cbo.inval (a0)  # 设备完成后丢弃第一块的旧副本
+cbo.inval (t0)  # 第二块也必须在重新加载前失效
 ```
 
 ::: details 练习｜交给设备前改做 flush，完成后还需要处理吗
